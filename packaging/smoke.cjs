@@ -9,7 +9,7 @@ const q = s=>w.document.querySelector(s);
 const click = async s=>{assert(q(s)&&!q(s).disabled,s);q(s).click();await wait()};
 let installed=false, deny=false, clipboard="";
 Object.defineProperty(w.navigator,"clipboard",{value:{writeText:async t=>{clipboard=t}}});
-const probes=[], installs=[];
+const probes=[], installs=[],updates=[];
 const calls=[], chats=new Map(), listeners={}, callbacks=[], controls=[];
 let paths=["D:/合同.png","D:/流水.xlsx"], version=0, slow=true;
 const part = name => [{text:"原文 "+name, kind:"OCR",label:"第 1 页",warning:""}];
@@ -19,6 +19,11 @@ w.__TAURI_INTERNALS__={
   async invoke(cmd,p){
     switch(cmd){
       case "plugin:event|listen":listeners[p.event]=callbacks[p.handler];return p.handler;
+      case "software_update":{
+        updates.push(p.action);
+        const ready=p.action==="check";
+        return {version:"0.3.0",ready,source:p.action==="startup"?"":"D:/shared",message:ready?"更新已就绪":"已是最新版本"}
+      }
       case "model_status":return installed;
       case "model_progress":return [16777216,20542732576,false,false,null];
       case "test_source":probes.push(p.source); if(deny) throw "测试文件头部 · 下载入口 www.modelscope.cn · HTTP 403。请求被拒。"; if(p.source==="huggingface") throw "无法连接"; return;
@@ -51,13 +56,30 @@ async function test(){
   const file=fs.readdirSync("dist/assets").find(n=>/^index-.*\.js$/.test(n));
   w.eval(fs.readFileSync("dist/assets/"+file,"utf8"));
   await wait(180);
+  await click('button[title="检查更新"]');
+  assert(q(".dialog").textContent.includes("首次使用"));
+  await click(".dialog .primary");
+  assert(q(".dialog").textContent.includes("已是最新版本"));
+  await click(".dialog .close");
+  await click('button[title="检查更新"]');
+  assert(q(".dialog .primary").textContent.includes("重启并安装"));
+  assert.deepEqual(updates,["startup","folder","check"]);
+  await click(".dialog .close");
+  console.log("PASS: update button, first folder setup, version check and restart offer");
   await click(".engine");
-  assert.equal(q("#model-source").value,"modelscope");
+  assert.equal(q("#model-source").value,"gitcode");
+  assert(q('fieldset [aria-pressed="true"]').textContent.includes("4 路"));
+  await click('fieldset button:last-child');
+  assert(q('fieldset [aria-pressed="true"]').textContent.includes("单连接"));
+  await click('fieldset button:first-of-type');
   assert.equal(probes.length,0);
   assert(q(".dialog .primary").textContent.includes("继续下载"));
   await click('[data-testid="test-source"]');
   assert(q(".dialog").textContent.includes("已读到模型首尾分段"));
   const changeSource=async s=>{q("#model-source").value=s;q("#model-source").dispatchEvent(new w.Event("change",{bubbles:true}));await wait()};
+  await changeSource("atomgit");
+  await click('[data-testid="test-source"]');
+  assert(q(".dialog").textContent.includes("已读到模型首尾分段"));
   await changeSource("huggingface");
   await click('[data-testid="test-source"]');
   assert(q(".error").textContent.includes("无法连接"));
@@ -70,17 +92,18 @@ async function test(){
   assert(clipboard.includes("测试文件头部") && clipboard.includes("HTTP 403") && clipboard.includes("20542732575") && clipboard.includes("f4ffe03c"));
   assert.equal(installs.length,0);
   deny=false;
+  await changeSource("gitcode");
   await click('[data-testid="test-source"]');
   assert(!q('[data-testid="copy-it"]'));
-  assert.deepEqual(probes,["modelscope","huggingface","modelscope","modelscope"]);
+  assert.deepEqual(probes,["gitcode","atomgit","huggingface","modelscope","gitcode"]);
   console.log("PASS: blocked connection offers offline import and user-controlled diagnostics");
   await click(".dialog .primary");
   assert.equal(installs.length,1);
-  assert.equal(installs[0].source,"modelscope");
+  assert.equal(installs[0].source,"gitcode");assert.equal(installs[0].lanes,4);
   assert.equal(installs[0].local,false);
   assert(q(".dialog").textContent.includes("已就绪"));
   await click(".dialog .close");
-  console.log("PASS: default ModelScope, explicit testing, source change, error recovery, resume, install");
+  console.log("PASS: default GitCode / 4 lanes, AtomGit, explicit testing, source change, error recovery, resume, install");
   await click(".drop");
   assert(q(".progress").textContent.includes("第 2 页"));
   assert.equal(q("progress").value,1);

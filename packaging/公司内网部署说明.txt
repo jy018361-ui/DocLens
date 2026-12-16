@@ -1,6 +1,11 @@
-DocLens 0.2.2 | 公司内网部署说明 | Windows x64
+DocLens 0.3.0 | 公司内网部署说明 | Windows x64
 
 请 IT 协助确认是否允许下载以下公开模型，优先使用公司批准的内网共享目录分发。DocLens 在本地完成 OCR 和推理，下载模型时不上传业务文档。
+
+软件更新
+首次部署请使用 0.3.0 或更高版本。把签名清单 latest.json 和对应版本的原名 Portable.zip 放到员工只读的共享目录。发布新版先上传 ZIP，再替换 latest.json。
+用户在软件右上角点「检查更新」选择该目录，之后启动时自动检查，重启时安装。也可以由 IT 在程序旁预置 UTF-8 文本 updates.path，内容仅为共享文件夹绝对路径。
+无需为员工分配 GitHub 访问令牌。更新包只替换应用程序文件。请勿将个人 data 或 models 文件夹上传到更新目录。
 
 一、内网分发（用户电脑不需要访问模型站点）
 1. 在获准下载的电脑上获取下列文件。若已有一台电脑在 DocLens 里装好了同一版本，可直接使用其程序目录下 models 文件夹中的完整 .gguf 文件。请勿分发 .part 临时文件或包含文档缓存的 data 文件夹。
@@ -10,11 +15,17 @@ DocLens 0.2.2 | 公司内网部署说明 | Windows x64
 文件名  Qwen3.6-35B-A3B-Q4_K_M.gguf
 字节数  20,542,732,576
 SHA-256  f4ffe03c9139e6a905a5d346f77d9fabdd179367c3280dfd005d1e75ca5ed8c8
-魔搭固定版本下载地址
+推荐下载方式
+在获准下载的电脑上打开 DocLens，选择 GitCode AI，点击「测试连接」后「下载并安装」。客户端直接调用 Git LFS 接口，仅请求上方指定文件。无需安装 Git 或克隆整库。
+GitCode 仓库  https://gitcode.com/hf_mirrors/ggml-org/Qwen3.6-35B-A3B-GGUF
+AtomGit 仓库  https://atomgit.com/hf_mirrors/ggml-org/Qwen3.6-35B-A3B-GGUF
+魔搭固定版本下载地址（仅在网络允许时手动选择）
 https://www.modelscope.cn/models/ggml-org/Qwen3.6-35B-A3B-GGUF/resolve/2cc386b763451028f778adcd444348831b7b9641/Qwen3.6-35B-A3B-Q4_K_M.gguf
 
 二、如需允许客户端在线安装，请按公司策略核查以下请求
-• 入口 www.modelscope.cn，经 HTTPS 302 重定向至下载节点。本次实测为 cdn-lfs-cn-1.modelscope.cn，实际域名可能变化，请按报错中显示的域名核查。
+• GitCode AI 和 AtomGit 分别向 gitcode.com 和 atomgit.com 发送 HTTPS POST 至 /hf_mirrors/ggml-org/Qwen3.6-35B-A3B-GGUF.git/info/lfs/objects/batch，使用相同的 lfs-ai-cdn.gitcode.com 节点通过 GET 获取文件。临时链接自动续期。若该节点无法访问，两条线路都会受影响，可使用内网导入。
+• GitCode 和 AtomGit 默认最多 4 路并行，也可手动选择单连接。软件只请求用户选择的下载源及该源的下载节点。
+• 仅选用魔搭时，入口为 www.modelscope.cn，经 HTTPS 302 重定向至下载节点。本次实测为 cdn-lfs-cn-1.modelscope.cn，实际域名可能变化，请按报错中显示的域名核查。
 • 使用 HTTPS TCP 443、GET、Range。测试先读取 bytes=0-63，再读取 bytes=20542732512-20542732575。正常下载每段最多 16 MiB。预期分段返回 HTTP 206 及对应的 Content-Range。
 • 请按诊断时间、请求域名和客户端版本核查代理或网关日志，确认是否允许 GGUF 文件、重定向、分段请求及约 20.54 GB 的文件。若网关放行，请进一步核查站点或下载节点的拒绝响应。
 • HTTP 403 表示请求被拒。仅凭状态码无法判断拒绝来自网络网关、站点或下载节点。无需关闭安全软件或更改证书验证设置。

@@ -43,6 +43,7 @@ import {
 } from "lucide-react";
 import { presets } from "./templates";
 import { Installer } from "./Installer";
+import { Updates } from "./Updates";
 import "./style.css";
 
 type Part = { label: string; kind: string; text: string; warning: string };
@@ -618,6 +619,7 @@ function App() {
           </button>
           <b className="cut">{chat.title}</b>
           <span className="grow" />
+          <Updates busy={!!busy || !!task.trim()} />
           <div className="safe">
             <ShieldCheck />
             文件在本机处理

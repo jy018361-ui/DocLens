@@ -33,3 +33,8 @@ updates.json
 updates.path
 *.bak
 *.onnx
+packaging/fix*/
+packaging/gitmeta-*/
+.doclens-*/
+*.dpapi
+*.sig

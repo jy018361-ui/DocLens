@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "doclens"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "calamine",
@@ -833,8 +833,10 @@ dependencies = [
  "quick-xml 0.41.0",
  "reqwest",
  "rig-core",
+ "ring",
  "rusqlite",
  "rust_xlsxwriter",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",

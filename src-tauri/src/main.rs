@@ -5,8 +5,11 @@ mod document;
 mod formats;
 mod ocr;
 mod tools;
+mod update;
 mod work;
 fn main() {
-    app::run()
+    if !update::startup() {
+        app::run()
+    }
 }
 mod install;

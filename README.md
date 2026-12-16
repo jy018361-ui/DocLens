@@ -1,0 +1,27 @@
+# DocLens 文档助手
+
+面向 Windows 10/11 x64 的本地文档助手。使用 Rust、Tauri 2、React 和 Rig。把 PDF、图片、Excel、Word、PPT、文本或 ZIP 拖到会话后，应用会自动提取原文，对支持的图片进行 OCR。提问时会话内的资料共享上下文。
+
+- [使用说明](packaging/使用说明.txt)
+- [公司内网部署](packaging/公司内网部署说明.txt)
+- [Windows 发布与更新](UPDATES.md)
+
+## 使用
+
+打开完整解压的便携版，或安装含 WebView2 的安装版。本地 OCR 和原文导出可独立使用。问答需要在左下角下载或导入指定的 Qwen3.6-35B-A3B Q4_K_M GGUF。建议 32 GB 以上内存。
+
+从 0.3.0 开始，右上角提供「检查更新」。首次选择放有签名清单和便携包的共享目录后，后续启动会自动检查。源码托管在私有仓库，员工电脑无需访问 GitHub。旧版第一次升级需手工安装。
+
+## 开发
+
+推荐在 Windows x64 使用 PowerShell 7、Node 22、Rust stable MSVC、Visual Studio C++ Build Tools、Windows SDK 与 WebView2。
+
+```powershell
+npm ci
+npm run build
+node packaging/smoke.cjs
+cargo build --locked --release --manifest-path src-tauri/Cargo.toml
+cargo test --locked --release --manifest-path src-tauri/Cargo.toml update::
+```
+
+仓库只保存源码、锁文件、更新公钥、构建和测试脚本。模型、测试文档、DLL、凭据、签名私钥、缓存及安装文件不进 Git。需要运行 OCR 和完整回归时，按发布说明准备本地依赖。请勿将处理过业务资料的运行目录作为分发包。

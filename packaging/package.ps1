@@ -81,6 +81,8 @@ if($Setup){
  if($LASTEXITCODE){throw '安装程序生成失败'}
  $files+=$setupFile
 }
+& "$PSScriptRoot/sign-update.ps1"
+$files+="$out/latest.json"
 Get-FileHash -LiteralPath $files | ForEach-Object { $_.Hash.ToLower()+'  '+(Split-Path -Leaf $_.Path) } | Set-Content "$out/SHA256.txt" -Encoding ascii
 Copy-Item -LiteralPath "$out/SHA256.txt" -Destination "$out/SHA256-$version.txt"
 Get-Item -LiteralPath $files | Format-Table Name,Length

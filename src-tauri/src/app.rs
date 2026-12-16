@@ -211,6 +211,7 @@ pub fn run() {
             read_source,
             crate::work::control,
             crate::work::history,
+            crate::update::software_update,
             model_status,
             analyze,
             release,

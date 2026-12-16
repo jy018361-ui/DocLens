@@ -1,4 +1,4 @@
-DocLens 0.2.2 • Windows x64
+DocLens 0.3.0 • Windows x64
 
 Original OCR assets supplied with GridStruct v0.2.4
 https://github.com/Clayprocess/GridStruct-v2/tree/v0.2.4/assets/models

@@ -31,7 +31,7 @@ $env:PATH="$env:SystemRoot\System32;$env:SystemRoot"
 if($LASTEXITCODE){throw '本地推理引擎加载失败'}
 # 从刚解压的 assets 目录加载动态库与模型，样例仅在临时验收目录中加入。
 Copy-Item -LiteralPath assets/sample.png,assets/sample.pdf -Destination "$root/assets"
-$testFlags=@('--test-threads=1','--skip','live_ms_ranges')
+$testFlags=@('--test-threads=1','--skip','live_ms_ranges','--skip','live_gitcode_ranges','--skip','release_update_smoke')
 if(Test-Path assets/fixtures/bundle.zip){
  Copy-Item -LiteralPath assets/fixtures -Destination "$root/assets" -Recurse
  $testFlags+='--include-ignored'
@@ -42,6 +42,14 @@ Copy-Item -LiteralPath $test.FullName -Destination "$root/tests/check.exe"
 Copy-Item "$root/*.dll" "$root/tests"
 Push-Location $testdir
 try{ & ./check.exe @testFlags | Out-Host; if($LASTEXITCODE){throw '测试失败'}}finally{Pop-Location}
+$trial=Join-Path $check "update-test"
+New-Item -ItemType Directory -Path $trial,"$trial/models","$trial/data" |Out-Null
+New-Item -ItemType File -Path "$trial/test-only.marker","$trial/models/dummy.gguf","$trial/data/keep.txt"|Out-Null
+Copy-Item -LiteralPath $test.FullName -Destination "$trial/DocLens.exe"
+Copy-Item "$root/*.dll" $trial
+$env:DOCLENS_TEST_FEED=(Get-Item 发布).FullName
+& "$trial/DocLens.exe" release_update_smoke --ignored --nocapture | Out-Host
+if($LASTEXITCODE){throw '签名更新自测失败'}
 Set-Content "$PSScriptRoot/last-check.txt" $check
 Write-Output $check
 

@@ -1,6 +1,6 @@
 [package]
 name="doclens"
-version="0.2.2"
+version="0.3.0"
 edition="2024"
 [build-dependencies]
 tauri-build="2"
@@ -10,6 +10,8 @@ tauri-plugin-dialog="2"
 anyhow="1"
 serde={version="1",features=["derive"]}
 serde_json="1"
+ring="0.17"
+semver="1"
 sha2="0.10"
 rusqlite={version="0.37",features=["bundled"]}
 rust_xlsxwriter="=0.96.0"
@@ -34,5 +36,3 @@ debug=0
 opt-level=2
 [profile.release]
 strip=true
-
-

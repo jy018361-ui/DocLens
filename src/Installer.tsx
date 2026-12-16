@@ -3,7 +3,13 @@ import guide from "../packaging/公司内网部署说明.txt?raw";
 import { invoke } from "@tauri-apps/api/core";
 import { Download, FolderOpen, LoaderCircle, CheckCircle2 } from "lucide-react";
 
-type Source = "modelscope" | "huggingface";
+const sources = {
+  gitcode: "GitCode AI",
+  atomgit: "AtomGit",
+  modelscope: "魔搭 ModelScope",
+  huggingface: "Hugging Face",
+};
+type Source = keyof typeof sources;
 type Progress = [number, number, boolean, boolean, Source | null];
 export function Installer({ refresh }: { refresh: () => void }) {
   const [[n, total, active, checking, current], update] = useState<Progress>([
@@ -13,7 +19,9 @@ export function Installer({ refresh }: { refresh: () => void }) {
     false,
     null,
   ]);
-  const [source, select] = useState<Source>("modelscope");
+  const [source, select] = useState<Source>("gitcode");
+  const [lanes, setLanes] = useState(4);
+  const isLfs = source === "gitcode" || source === "atomgit";
   const [testing, test] = useState(false);
   const [pending, setPending] = useState(false);
   const [ok, passed] = useState(false);
@@ -33,19 +41,16 @@ export function Installer({ refresh }: { refresh: () => void }) {
     if (!local && reason.includes("HTTP ") && reason.includes(" · ")) {
       report(
         [
-          "DocLens 0.2.2",
+          "DocLens 0.3.0",
           new Date().toISOString(),
-          source === "modelscope" ? "魔搭 ModelScope" : "Hugging Face",
+          sources[source],
           reason,
         ].join("\n"),
       );
     }
   }
   const offline = /HTTP (401|403|407|451)\b/.test(err) && !!diagnosis;
-  const details =
-    diagnosis +
-    "\n\n" +
-    (source === "modelscope" ? guide : guide.split("二、")[0]);
+  const details = diagnosis + "\n\n" + guide;
   async function copyInfo() {
     try {
       await navigator.clipboard.writeText(details);
@@ -91,7 +96,11 @@ export function Installer({ refresh }: { refresh: () => void }) {
     passed(false);
     setPending(true);
     try {
-      await invoke("install_model", { local, source });
+      await invoke("install_model", {
+        local,
+        source,
+        lanes: !local && isLfs ? lanes : 1,
+      });
       refresh();
     } catch (e) {
       failed(e, local);
@@ -130,7 +139,9 @@ export function Installer({ refresh }: { refresh: () => void }) {
             reset();
           }}
         >
-          <option value="modelscope">魔搭 ModelScope（国内推荐）</option>
+          <option value="gitcode">GitCode AI（推荐）</option>
+          <option value="atomgit">AtomGit（与 GitCode 共用下载节点）</option>
+          <option value="modelscope">魔搭 ModelScope</option>
           <option value="huggingface">Hugging Face（原站）</option>
         </select>
         <button
@@ -143,12 +154,42 @@ export function Installer({ refresh }: { refresh: () => void }) {
           {testing ? "测试中" : "测试连接"}
         </button>
       </div>
+      {isLfs && !active && (
+        <fieldset className="row mb-3 text-sm" aria-label="下载连接数">
+          <span>下载连接</span>
+          {[4, 1].map((num) => (
+            <button
+              type="button"
+              className="bordered"
+              key={num}
+              aria-pressed={lanes === num}
+              disabled={busy}
+              style={
+                lanes === num
+                  ? {
+                      color: "var(--green)",
+                      borderColor: "var(--green)",
+                      background: "var(--soft)",
+                    }
+                  : {}
+              }
+              onClick={() => setLanes(num)}
+            >
+              {num === 4 ? "4 路并行" : "单连接"}
+            </button>
+          ))}
+        </fieldset>
+      )}
       <div className="text-sm mb-4 text-slate-600" aria-live="polite">
         {ok ? (
           <span className="flex items-center gap-1 text-emerald-700">
             <CheckCircle2 />
             已读到模型首尾分段。实际下载还需允许大文件。
           </span>
+        ) : isLfs ? (
+          "通过 " +
+          sources[source] +
+          " 获取 GGUF，使用 GitCode 下载节点，无需安装 Git。"
         ) : source === "modelscope" ? (
           "仅连接魔搭及其下载节点，文档留在本机。"
         ) : (
@@ -214,8 +255,7 @@ export function Installer({ refresh }: { refresh: () => void }) {
         </div>
       )}
       <div className="mb-2 text-sm">
-        请预留 21 GB 空间。公司网络受限时，可从内网共享目录导入同一份
-        GGUF，安装前会校验 SHA-256。
+        请预留 21 GB 空间。可从内网导入 GGUF，安装前校验 SHA-256。文档留在本机。
       </div>
     </>
   );
