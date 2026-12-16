@@ -1,0 +1,48 @@
+#requires -Version 7
+param([switch]$Setup)
+$ErrorActionPreference='Stop'
+Set-Location -LiteralPath "$PSScriptRoot\.."
+$version=(Get-Content 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).version
+$base="DocLens-$version-Windows-x64"
+$check=Join-Path $PSScriptRoot ("验收 测试-"+[guid]::NewGuid().ToString('N'))
+$root=Join-Path $check 'DocLens'
+$exe=Join-Path $root 'DocLens.exe'
+$zip=(Get-Item "发布/$base-Portable.zip").FullName
+[IO.Compression.ZipFile]::ExtractToDirectory($zip,$check)
+if(!(Test-Path $exe) -or (Get-ChildItem $check -Recurse -File | Where-Object { $_.Name -match '\.(gguf|part|sqlite.*|tmp|pdf|xlsx?|log|ini|py|pdb)$' })){throw '包内容异常'}
+$payload=Get-ChildItem $root -Recurse -File
+foreach($file in $payload){
+ if($file.Extension -in '.txt','.html','.json' -and (Select-String -LiteralPath $file.FullName -SimpleMatch -Pattern $HOME -Quiet)){throw "个人路径 $file"}
+}
+if($Setup){
+ $extract=Join-Path $check '单文件解包'
+ $setupFile=(Get-Item "发布/$base-Setup.exe").FullName
+ $proc=Start-Process -FilePath $setupFile -ArgumentList "/S /EXTRACTONLY /D=$extract" -WindowStyle Hidden -Wait -PassThru
+ if($proc.ExitCode){throw "安装包解包失败 $($proc.ExitCode)"}
+ if((Get-FileHash "$extract/WebView2.exe").Hash -ne (Get-FileHash 'packaging/deps/MicrosoftEdgeWebView2RuntimeInstallerX64.exe').Hash){ throw '运行库不匹配' }
+ foreach($file in $payload){
+  $rel=[IO.Path]::GetRelativePath($root,$file.FullName)
+  if((Get-FileHash $file.FullName).Hash -ne (Get-FileHash -LiteralPath (Join-Path $extract $rel)).Hash){throw "安装包内容不匹配 $rel"}
+ }
+ Write-Output "安装包与便携版全部 $($payload.Count) 个程序文件一致，WebView2 校验通过"
+}
+$env:PATH="$env:SystemRoot\System32;$env:SystemRoot"
+& "$root/llama/llama-server.exe" --version
+if($LASTEXITCODE){throw '本地推理引擎加载失败'}
+# 从刚解压的 assets 目录加载动态库与模型，样例仅在临时验收目录中加入。
+Copy-Item -LiteralPath assets/sample.png,assets/sample.pdf -Destination "$root/assets"
+$testFlags=@('--test-threads=1','--skip','live_ms_ranges')
+if(Test-Path assets/fixtures/bundle.zip){
+ Copy-Item -LiteralPath assets/fixtures -Destination "$root/assets" -Recurse
+ $testFlags+='--include-ignored'
+}
+$testdir=New-Item -ItemType Directory -Path "$root/tests"
+$test=Get-ChildItem 'src-tauri/target/release/deps/doclens-*.exe' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+Copy-Item -LiteralPath $test.FullName -Destination "$root/tests/check.exe"
+Copy-Item "$root/*.dll" "$root/tests"
+Push-Location $testdir
+try{ & ./check.exe @testFlags | Out-Host; if($LASTEXITCODE){throw '测试失败'}}finally{Pop-Location}
+Set-Content "$PSScriptRoot/last-check.txt" $check
+Write-Output $check
+
+

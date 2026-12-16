@@ -1,0 +1,997 @@
+import { useState, useRef, useEffect } from "react";
+import { createRoot } from "react-dom/client";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import Markdown from "react-markdown";
+import gfm from "remark-gfm";
+import {
+  ScanText,
+  Files,
+  FileText,
+  FileSpreadsheet,
+  FileImage,
+  ArrowUp,
+  ArrowUpRight,
+  BookmarkPlus,
+  BookOpen,
+  ChevronDown,
+  ChevronRight,
+  Clock3,
+  Copy,
+  Cpu,
+  Download,
+  FileUp,
+  FolderOpen,
+  History,
+  LoaderCircle,
+  MessageSquare,
+  Paperclip,
+  Pause,
+  Play,
+  Plus,
+  RotateCw,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  Trash2,
+  X,
+  Check,
+  TriangleAlert,
+  PanelLeft,
+  Search,
+} from "lucide-react";
+import { presets } from "./templates";
+import { Installer } from "./Installer";
+import "./style.css";
+
+type Part = { label: string; kind: string; text: string; warning: string };
+type Doc = {
+  path: string;
+  name: string;
+  key?: string;
+  sections?: Part[];
+  error?: string;
+};
+type Turn = {
+  q: string;
+  a: string;
+  error?: string;
+  files: string[];
+  keys: string[];
+  pending?: boolean;
+};
+type Chat = { id: string; title: string; docs: Doc[]; turns: Turn[] };
+type Summary = { id: string; title: string; updated: number };
+type Progress = {
+  stage: string;
+  current: number;
+  total: number;
+  detail: string;
+};
+const empty = (): Chat => ({
+  id: crypto.randomUUID(),
+  title: "新任务",
+  docs: [],
+  turns: [],
+});
+const formats = "PDF · Word · Excel · PPT · 图片 · CSV · 文本 · ZIP";
+const titleOf = (s: string) => s.trim().replace(/\s+/g, " ").slice(0, 32);
+const nameOf = (p: string) => p.split(/[\\/]/).pop()!;
+const fresh = (): Progress => ({
+  stage: "正在读取",
+  current: 0,
+  total: 0,
+  detail: "",
+});
+const hist = <T,>(action: string, id = "", body?: unknown) =>
+  invoke<T>("history", { action, id, body });
+const actions = {
+  跨文件核对:
+    "交叉核对所有附件中的编号、主体、日期和金额。用表格列出匹配依据、差异及各文件的原文位置，单列无法匹配的记录。",
+  关键信息摘录:
+    "从全部资料中提取涉及的主体、日期、金额和关键条款，按事项合并整理并标明来源文件及页码。",
+  异常事项分析:
+    "找出这些资料中的异常金额、日期冲突和缺失信息，区分已核实的事实与需要进一步核对的事项。",
+};
+function fileIcon(n: string) {
+  if (/\.(xlsx?|xlsb|xlsm|ods|csv|tsv)$/i.test(n))
+    return <FileSpreadsheet className="green" />;
+  if (/\.(jpe?g|png|tiff?|bmp|webp)$/i.test(n))
+    return <FileImage className="violet" />;
+  return <FileText className={/\.pdf$/i.test(n) ? "red" : "blue"} />;
+}
+function raw(d: Doc) {
+  return (
+    d.sections
+      ?.map(
+        (p) =>
+          "【" +
+          p.label +
+          "】" +
+          (p.warning ? "  " + p.warning : "") +
+          "\n" +
+          p.text,
+      )
+      .join("\n\n") || ""
+  );
+}
+function note(d: Doc) {
+  return d.sections?.filter((p) => p.warning).length || 0;
+}
+function outputs(content: string, name: string, show: (s: string) => void) {
+  async function save(ext: string) {
+    try {
+      const fname = name.replace(/[\\/:*?"<>|\n\r]/g, "_").slice(0, 56);
+      if (await invoke("export", { name: fname + "." + ext, content }))
+        show("已保存 " + fname + "." + ext);
+    } catch (e) {
+      show(String(e));
+    }
+  }
+  return (
+    <div className="output">
+      <button
+        disabled={!content}
+        onClick={() =>
+          navigator.clipboard
+            .writeText(content)
+            .then(() => show("已复制"))
+            .catch(() => show("复制失败"))
+        }
+      >
+        <Copy />
+        复制
+      </button>
+      <button disabled={!content} onClick={() => save("xlsx")}>
+        <FileSpreadsheet />
+        导出 Excel
+      </button>
+      <button disabled={!content} onClick={() => save("docx")}>
+        <Download />
+        Word
+      </button>
+    </div>
+  );
+}
+function Preview({
+  doc,
+  close,
+  show,
+}: {
+  doc: Doc;
+  close: () => void;
+  show: (s: string) => void;
+}) {
+  const [query, filter] = useState(""),
+    [index, move] = useState(0),
+    [slice, seek] = useState(0);
+  const pages = doc.sections || [];
+  const list = pages.filter(
+    (p) => !query || p.label.includes(query) || p.text.includes(query),
+  );
+  const p = list[index] || list[0],
+    size = 24000,
+    count = Math.max(1, Math.ceil((p?.text.length || 0) / size));
+  return (
+    <div
+      className="shade"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) close();
+      }}
+    >
+      <section className="preview" role="dialog" aria-label="文件原文">
+        <div className="bar">
+          {fileIcon(doc.name)}
+          <b className="cut">{doc.name}</b>
+          <span className="grow" />
+          <button onClick={close} title="关闭">
+            <X />
+          </button>
+        </div>
+        {doc.error && <p className="error">{doc.error}</p>}
+        <div className="search">
+          <Search />
+          <input
+            placeholder="搜索标题或原文"
+            value={query}
+            onChange={(e) => {
+              filter(e.target.value);
+              move(0);
+              seek(0);
+            }}
+          />
+          <small>
+            {list.length} / {pages.length} 段
+          </small>
+        </div>
+        {list.length > 0 && (
+          <select
+            value={index}
+            onChange={(e) => {
+              move(Number(e.target.value));
+              seek(0);
+            }}
+          >
+            {list.map((v, i) => (
+              <option key={i} value={i}>
+                {v.warning ? "⚠ " : ""}
+                {v.label} · {v.kind}
+              </option>
+            ))}
+          </select>
+        )}
+        {p?.warning && <div className="warn">{p.warning}</div>}
+        <div className="source" key={index + "-" + slice + "-" + query}>
+          <pre>
+            {p
+              ? p.text.slice(slice * size, (slice + 1) * size) ||
+                "此部分没有提取到文字"
+              : pages.length
+                ? "没有匹配内容"
+                : "等待解析完成"}
+          </pre>
+        </div>
+        {count > 1 && (
+          <div className="bar">
+            <button disabled={slice === 0} onClick={() => seek(slice - 1)}>
+              上一段
+            </button>
+            {slice + 1} / {count}
+            <button
+              disabled={slice + 1 >= count}
+              onClick={() => seek(slice + 1)}
+            >
+              下一段
+            </button>
+          </div>
+        )}
+        {outputs(raw(doc), doc.name + "_原文", show)}
+      </section>
+    </div>
+  );
+}
+function App() {
+  const [chat, setChat] = useState<Chat>(empty),
+    [history, setHistory] = useState<Summary[]>([]);
+  const [task, setTask] = useState(""),
+    [templates, save] = useState<Record<string, string>>(() =>
+      JSON.parse(localStorage.getItem("prompts") || "{}"),
+    );
+  const [modal, open] = useState(""),
+    [title, setTitle] = useState(""),
+    [model, setModel] = useState(false),
+    [notice, show] = useState(""),
+    [drag, setDrag] = useState(false);
+  const [busy, work] = useState(""),
+    [paused, pause] = useState(false),
+    [prog, progress] = useState(fresh),
+    [elapsed, time] = useState(0),
+    [focus, select] = useState(""),
+    [hidden, hide] = useState(false),
+    [current, file] = useState("");
+  const [deleted, ask] = useState(""),
+    [small, collapse] = useState(false);
+  const stop = useRef(false),
+    lock = useRef(false),
+    input = useRef<HTMLTextAreaElement>(null),
+    end = useRef<HTMLDivElement>(null);
+  const all = { ...actions, ...presets, ...templates },
+    docs = chat.docs,
+    selected = docs.find((d) => d.path === focus);
+  const list = () =>
+    hist<Summary[]>("list")
+      .then(setHistory)
+      .catch((e) => show(String(e)));
+  const refresh = () =>
+    invoke<boolean>("model_status")
+      .then(setModel)
+      .catch(() => setModel(false));
+  async function persist(c: Chat) {
+    setChat(c);
+    const slim = { ...c, docs: c.docs.map(({ sections, ...rest }) => rest) };
+    await hist("save", c.id, slim);
+    await list();
+  }
+  function begin(label: string) {
+    if (lock.current) return false;
+    lock.current = true;
+    stop.current = false;
+    pause(false);
+    work(label);
+    progress(fresh());
+    time(0);
+    return true;
+  }
+  function finish() {
+    lock.current = false;
+    work("");
+    file("");
+    pause(false);
+  }
+  async function parse(c: Chat) {
+    if (!begin("解析")) return;
+    try {
+      await invoke("control", { action: 0 });
+      await persist(c);
+      for (let i = 0; i < c.docs.length && !stop.current; i++) {
+        const d = c.docs[i];
+        if (d.sections && !d.error) continue;
+        file(d.path);
+        progress(fresh());
+        let next: Doc;
+        try {
+          const doc = await invoke<Doc>("recognize", { path: d.path });
+          const bad = doc.sections?.filter((p) =>
+            ["失败", "跳过"].includes(p.kind),
+          );
+          const error = !doc.sections?.some((p) => p.text.trim())
+            ? "未读取到文字，请检查文件"
+            : bad?.length
+              ? bad.length + " 个附件未解析，请查看原文并修复源文件"
+              : undefined;
+          next = { ...doc, path: d.path, error };
+        } catch (e) {
+          next = {
+            ...d,
+            error: stop.current ? "已中断，可继续解析" : String(e),
+          };
+        }
+        c = { ...c, docs: c.docs.map((x, j) => (j === i ? next : x)) };
+        await persist(c);
+      }
+    } catch (e) {
+      show("任务保存失败：" + String(e));
+    } finally {
+      finish();
+    }
+  }
+  function add(paths: string[]) {
+    if (lock.current) {
+      show("请先等待当前操作完成");
+      return;
+    }
+    const batch = Array.from(new Set(paths)).filter(
+      (p) => !docs.some((d) => d.path === p),
+    );
+    if (!batch.length) {
+      if (paths.length) show("该文件已在本会话中");
+      return;
+    }
+    const extra = batch.map((path) => ({ path, name: nameOf(path) }));
+    const next = {
+      ...chat,
+      title: docs.length ? chat.title : titleOf(extra[0].name),
+      docs: [...docs, ...extra],
+    };
+    collapse(false);
+    void parse(next);
+  }
+  const latest = useRef(add);
+  latest.current = add;
+  const pick = () =>
+    invoke<string[]>("pick")
+      .then((paths) => latest.current(paths))
+      .catch((e) => show(String(e)));
+  useEffect(() => {
+    list();
+    refresh();
+    const id = setInterval(refresh, 20000);
+    const dragger = getCurrentWebview().onDragDropEvent((e) => {
+      setDrag(["enter", "over"].includes(e.payload.type));
+      if (e.payload.type === "drop") latest.current(e.payload.paths);
+    });
+    const listener = listen<Progress>("work-progress", (e) =>
+      progress(e.payload),
+    );
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        open("");
+        select("");
+      }
+    };
+    window.addEventListener("keydown", key);
+    return () => {
+      clearInterval(id);
+      dragger.then((f) => f());
+      listener.then((f) => f());
+      window.removeEventListener("keydown", key);
+    };
+  }, []);
+  useEffect(() => {
+    if (notice) {
+      const t = setTimeout(() => show(""), 5000);
+      return () => clearTimeout(t);
+    }
+  }, [notice]);
+  useEffect(() => {
+    if (busy && !paused) {
+      const t = setInterval(() => time((s) => s + 1), 1000);
+      return () => clearInterval(t);
+    }
+  }, [busy, paused]);
+  useEffect(() => {
+    end.current?.scrollIntoView({ block: "end" });
+  }, [chat.turns, chat.id]);
+  async function restore(id: string) {
+    if (!begin("恢复")) return;
+    try {
+      const c = await hist<Chat>("read", id);
+      for (const d of c.docs)
+        if (d.key) {
+          try {
+            d.sections = (
+              await invoke<Doc>("read_source", { key: d.key, name: d.name })
+            ).sections;
+          } catch {
+            d.error = "缓存已清理，请重新解析";
+          }
+        }
+      c.turns = c.turns.map((t) =>
+        t.pending ? { ...t, pending: false, error: "任务中断，可继续分析" } : t,
+      );
+      setChat(c);
+      setTask("");
+      select("");
+      collapse(false);
+    } catch (e) {
+      show(String(e));
+    } finally {
+      finish();
+    }
+  }
+  function reset() {
+    if (lock.current) return;
+    setChat(empty());
+    setTask("");
+    select("");
+    collapse(false);
+    open("");
+  }
+  const failed = docs.filter((d) => d.error || !d.sections);
+  async function send(q = task) {
+    if (lock.current || !q.trim()) return;
+    if (!docs.length) {
+      pick();
+      return;
+    }
+    if (failed.length) {
+      show("部分文件未完成解析，请重试或移出后再提问");
+      return;
+    }
+    if (!model) {
+      open("model");
+      return;
+    }
+    if (!begin("分析")) return;
+    const turn: Turn = {
+      q: q.trim(),
+      a: "",
+      pending: true,
+      files: docs.map((d) => d.name),
+      keys: docs.map((d) => d.key!),
+    };
+    const c = { ...chat, title: chat.turns.length ? chat.title : titleOf(q) };
+    const changed = (v: Partial<Turn>) => ({
+      ...c,
+      turns: [...chat.turns, { ...turn, ...v }],
+    });
+    try {
+      await invoke("control", { action: 0 });
+      await persist(changed({}));
+      setTask("");
+      const past = chat.turns
+        .filter(
+          (m) =>
+            m.a &&
+            m.keys?.length === m.files.length &&
+            m.files.every((n, i) =>
+              docs.some((d) => d.name === n && d.key === m.keys[i]),
+            ),
+        )
+        .map((m) => "用户：" + m.q + "\n助手：" + m.a)
+        .join("\n");
+      let result;
+      try {
+        const a = await invoke<string>("analyze", {
+          sources: docs.map((d) => [d.name, d.key]),
+          task: turn.q,
+          past,
+        });
+        result = changed({ a, pending: false });
+      } catch (e) {
+        result = changed({ pending: false, error: String(e) });
+      }
+      await persist(result);
+    } catch (e) {
+      show("保存失败：" + String(e));
+    } finally {
+      finish();
+    }
+  }
+  function useTemplate(s: string) {
+    setTask(s);
+    open("");
+    setTimeout(() => input.current?.focus(), 0);
+  }
+  function store(next: Record<string, string>) {
+    localStorage.setItem("prompts", JSON.stringify(next));
+    save(next);
+    open("");
+    setTitle("");
+  }
+  async function remove(d: Doc) {
+    if (lock.current) return;
+    const c = { ...chat, docs: docs.filter((x) => x !== d) };
+    if (!c.docs.length && !c.turns.length) {
+      await hist("delete", chat.id);
+      reset();
+      await list();
+    } else await persist(c);
+  }
+  const state = (d: Doc) =>
+    d.path === current
+      ? "解析中"
+      : d.error
+        ? "需检查"
+        : !d.sections
+          ? "等待解析"
+          : note(d)
+            ? note(d) + " 处提示"
+            : d.sections.length + " 段 · 已读取";
+  const idx = docs.findIndex((d) => d.path === current);
+  return (
+    <div className={"layout " + (hidden ? "hiddenNav" : "")}>
+      {!hidden && (
+        <aside>
+          <div className="brand">
+            <span className="mark">
+              <ScanText size={23} />
+            </span>
+            DocLens <small>本地版</small>
+          </div>
+          <button className="new" disabled={!!busy} onClick={reset}>
+            <Plus />
+            新建会话
+          </button>
+          <button className="nav" onClick={() => open("templates")}>
+            <BookOpen />
+            业务模板
+            <span className="grow" />
+            <small>{Object.keys(all).length}</small>
+          </button>
+          <div className="sub">
+            <History />
+            历史会话
+          </div>
+          <nav>
+            {history.length === 0 && <p>添加文件后自动保存</p>}
+            {history.map((h) => (
+              <div
+                className={"item " + (h.id === chat.id ? "current" : "")}
+                key={h.id}
+              >
+                <button
+                  title={h.title}
+                  disabled={!!busy}
+                  onClick={() => restore(h.id)}
+                >
+                  <MessageSquare />
+                  <span className="cut">{h.title}</span>
+                </button>
+                <button
+                  disabled={!!busy}
+                  title="删除会话"
+                  onClick={() => {
+                    ask(h.id);
+                    open("delete");
+                  }}
+                >
+                  <Trash2 />
+                </button>
+              </div>
+            ))}
+          </nav>
+          <button
+            className="engine"
+            onClick={() => {
+              refresh();
+              open("model");
+            }}
+          >
+            <Cpu size={21} />
+            <span>
+              Qwen3.6 · 35B
+              <small>
+                <i className={model ? "on" : ""} />
+                {model ? "本地模型已安装" : "点击安装模型"}
+              </small>
+            </span>
+            <ChevronRight />
+          </button>
+        </aside>
+      )}
+      <main>
+        <header>
+          <button title="切换侧栏" onClick={() => hide(!hidden)}>
+            <PanelLeft size={18} />
+          </button>
+          <b className="cut">{chat.title}</b>
+          <span className="grow" />
+          <div className="safe">
+            <ShieldCheck />
+            文件在本机处理
+          </div>
+          {hidden && (
+            <button onClick={() => open("model")}>
+              <Cpu />
+              模型
+            </button>
+          )}
+          <button disabled={!!busy} className="bordered" onClick={pick}>
+            <Plus />
+            添加文件
+          </button>
+        </header>
+        <section className="scroll">
+          <div className="thread">
+            {!docs.length && !chat.turns.length && (
+              <div className="intro">
+                <div className="docart">
+                  <FileText />
+                  <span>
+                    <ScanText />
+                  </span>
+                  <FileSpreadsheet />
+                </div>
+                <h1>今天要处理哪些资料？</h1>
+                <p>所有上传的文件都会加入当前会话，可以随时追加资料。</p>
+                <button disabled={!!busy} className="drop" onClick={pick}>
+                  <FileUp size={25} />
+                  <b>
+                    拖入文件，或 <em>点击选择</em>
+                  </b>
+                  <small>{formats}</small>
+                </button>
+                <div className="examples">
+                  {Object.entries(actions).map(([k, v]) => (
+                    <button key={k} onClick={() => useTemplate(v)}>
+                      {k}
+                      <ArrowUpRight />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            {docs.length > 0 && (
+              <div className="sources">
+                <div className="row">
+                  <button onClick={() => collapse(!small)}>
+                    <Files />
+                    会话资料 · {docs.length}{" "}
+                    <ChevronDown className={small ? "up" : ""} />
+                  </button>
+                  <small>全部自动加入上下文</small>
+                  <span className="grow" />
+                  {failed.length > 0 && !busy && (
+                    <button className="retry" onClick={() => parse(chat)}>
+                      <RotateCw />
+                      继续解析
+                    </button>
+                  )}
+                </div>
+                {!small && (
+                  <div className="gridfiles">
+                    {docs.map((d) => (
+                      <div
+                        key={d.path}
+                        className={"doc " + (d.error ? "bad" : "")}
+                      >
+                        <button onClick={() => select(d.path)} title={d.path}>
+                          <div className="fileicon">{fileIcon(d.name)}</div>
+                          <span className="cut">
+                            {d.name}
+                            <small>{state(d)}</small>
+                          </span>
+                        </button>
+                        <button
+                          disabled={!!busy}
+                          title="从会话移出"
+                          onClick={() =>
+                            remove(d).catch((e) => show(String(e)))
+                          }
+                        >
+                          <X />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {failed.length > 0 && !busy && (
+                  <div className="error">
+                    <TriangleAlert />
+                    {failed.length} 份资料未完成解析，请查看文件并重试或移出。
+                  </div>
+                )}
+                {!chat.turns.length && !busy && !failed.length && (
+                  <div className="hint">
+                    <Check />
+                    已读取全部资料，点击文件可查看和导出原文。
+                    {docs.some((d) => note(d)) ? "部分内容需核对。" : ""}
+                  </div>
+                )}
+              </div>
+            )}
+            {chat.turns.map((t, i) => (
+              <article key={i}>
+                <div className="question">{t.q}</div>
+                <div className="assistant">
+                  <span className="mini">
+                    <ScanText />
+                  </span>
+                  <b>DocLens</b>
+                  <small title={t.files.join("、")}>
+                    本轮资料 {t.files.length} 份
+                  </small>
+                </div>
+                {t.error ? (
+                  <div className="error">
+                    {t.error}
+                    <button disabled={!!busy} onClick={() => send(t.q)}>
+                      <RotateCw />
+                      重试
+                    </button>
+                  </div>
+                ) : t.pending ? (
+                  <div className="hint">正在处理本轮要求…</div>
+                ) : (
+                  <>
+                    <div className="answer">
+                      <Markdown
+                        remarkPlugins={[gfm]}
+                        components={{
+                          img: () => null,
+                          a: ({ children }) => <span>{children}</span>,
+                        }}
+                      >
+                        {t.a}
+                      </Markdown>
+                    </div>
+                    {outputs(t.a, chat.title + "_" + (i + 1), show)}
+                  </>
+                )}
+              </article>
+            ))}
+            <div ref={end} />
+          </div>
+        </section>
+        <div className="bottom">
+          <div className="thread">
+            {busy && (
+              <div className="progress">
+                <div className="row">
+                  {paused ? <Pause /> : <LoaderCircle className="spin" />}
+                  <b>{paused ? "已请求暂停" : prog.stage}</b>
+                  <span className="cut">
+                    {idx >= 0
+                      ? idx +
+                        1 +
+                        "/" +
+                        docs.length +
+                        " · " +
+                        docs[idx].name +
+                        " · "
+                      : ""}
+                    {prog.detail}
+                  </span>
+                  <span className="grow" />
+                  <small>
+                    <Clock3 />
+                    {elapsed}s
+                  </small>
+                  {prog.total > 0 && (
+                    <small>
+                      {prog.current} / {prog.total}
+                    </small>
+                  )}
+                  <button
+                    onClick={async () => {
+                      await invoke("control", { action: paused ? 0 : 1 });
+                      pause(!paused);
+                    }}
+                    disabled={stop.current}
+                    title="当前计算步骤结束后生效"
+                  >
+                    {paused ? <Play /> : <Pause />}
+                    {paused ? "继续" : "暂停"}
+                  </button>
+                  <button
+                    onClick={() => {
+                      stop.current = true;
+                      invoke("control", { action: 2 });
+                      pause(false);
+                      show("正在停止…");
+                    }}
+                  >
+                    <Square />
+                    停止
+                  </button>
+                </div>
+                <progress
+                  value={prog.total > 0 ? prog.current : undefined}
+                  max={prog.total || 1}
+                />
+              </div>
+            )}
+            <div className="compose">
+              <textarea
+                ref={input}
+                value={task}
+                onChange={(e) => setTask(e.target.value)}
+                onKeyDown={(e) => {
+                  if (
+                    e.key === "Enter" &&
+                    !e.shiftKey &&
+                    !e.nativeEvent.isComposing
+                  ) {
+                    e.preventDefault();
+                    send();
+                  }
+                }}
+                placeholder={
+                  chat.turns.length
+                    ? "继续追问，或添加新的文件…"
+                    : "说说你想从资料中了解什么…"
+                }
+              />
+              <div className="row">
+                <button title="添加文件" disabled={!!busy} onClick={pick}>
+                  <Paperclip />
+                  添加文件
+                </button>
+                <button onClick={() => open("templates")}>
+                  <BookOpen />
+                  模板
+                </button>
+                <button disabled={!task.trim()} onClick={() => open("save")}>
+                  <BookmarkPlus />
+                  存为模板
+                </button>
+                <span className="grow" />
+                <small>Shift + Enter 换行</small>
+                <button
+                  className="send"
+                  disabled={!!busy || !task.trim() || !!failed.length}
+                  title="发送"
+                  onClick={() => send()}
+                >
+                  <ArrowUp size={20} />
+                </button>
+              </div>
+            </div>
+            <div className="foot">
+              图片自动执行全量 OCR · 请对照原文复核重要结论
+            </div>
+          </div>
+        </div>
+      </main>
+      {selected && (
+        <Preview doc={selected} close={() => select("")} show={show} />
+      )}
+      {drag && (
+        <div className="drag">
+          <FolderOpen size={42} />
+          松开以添加到当前会话
+        </div>
+      )}
+      {modal && (
+        <div
+          className="shade"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) open("");
+          }}
+        >
+          <div className="dialog" role="dialog" aria-modal="true">
+            <button className="close" title="关闭" onClick={() => open("")}>
+              <X />
+            </button>
+            {modal === "model" ? (
+              <>
+                <h2>本地模型</h2>
+                <p>Qwen3.6-35B-A3B · Q4_K_M</p>
+                {model ? (
+                  <p>本地模型已就绪，提问时自动加载。</p>
+                ) : (
+                  <Installer refresh={refresh} />
+                )}
+                <small>
+                  建议 32 GB 或以上内存。仅解析、OCR 与导出原文无需安装大模型。
+                </small>
+              </>
+            ) : modal === "save" ? (
+              <>
+                <h2>保存为业务模板</h2>
+                <input
+                  placeholder="模板名称"
+                  autoFocus
+                  maxLength={50}
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                />
+                <button
+                  className="primary"
+                  disabled={!title.trim() || title.trim() in all}
+                  onClick={() => store({ ...templates, [title.trim()]: task })}
+                >
+                  {title.trim() in all ? "名称已存在" : "保存"}
+                </button>
+              </>
+            ) : modal === "templates" ? (
+              <>
+                <h2>业务模板</h2>
+                <p>选择后可修改要求，再发送给助手。</p>
+                <div className="library">
+                  {Object.entries(all).map(([k, v]) => (
+                    <div className="row" key={k}>
+                      <button onClick={() => useTemplate(v)}>
+                        <b>{k}</b>
+                        <small>{v}</small>
+                      </button>
+                      {templates[k] && (
+                        <button
+                          title="删除此模板"
+                          onClick={() => {
+                            ask(k);
+                            open("remove");
+                          }}
+                        >
+                          <Trash2 />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : modal === "delete" ? (
+              <>
+                <h2>删除会话？</h2>
+                <p>将移除会话记录，原文件及共享解析缓存会保留。</p>
+                <button
+                  className="primary"
+                  onClick={async () => {
+                    await hist("delete", deleted);
+                    if (chat.id === deleted) reset();
+                    open("");
+                    list();
+                  }}
+                >
+                  确认删除
+                </button>
+              </>
+            ) : (
+              <>
+                <h2>删除模板「{deleted}」？</h2>
+                <button
+                  className="primary"
+                  onClick={() => {
+                    const next = { ...templates };
+                    delete next[deleted];
+                    store(next);
+                  }}
+                >
+                  确认删除
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+      {notice && (
+        <div className="toast" role="status">
+          {notice}
+        </div>
+      )}
+    </div>
+  );
+}
+createRoot(document.getElementById("root")!).render(<App />);

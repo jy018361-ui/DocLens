@@ -1,0 +1,122 @@
+// Run after npm run build. In-memory IPC replaces the native file chooser and model.
+const { JSDOM } = require("jsdom");
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+const w = new JSDOM('<div id="root"></div>', {runScripts:"outside-only",url:"http://tauri.localhost/",pretendToBeVisual:true}).window;
+w.HTMLElement.prototype.scrollIntoView = () => {};
+const wait = (ms=45)=>new Promise(resolve=>setTimeout(resolve,ms));
+const q = s=>w.document.querySelector(s);
+const click = async s=>{assert(q(s)&&!q(s).disabled,s);q(s).click();await wait()};
+let installed=false, deny=false, clipboard="";
+Object.defineProperty(w.navigator,"clipboard",{value:{writeText:async t=>{clipboard=t}}});
+const probes=[], installs=[];
+const calls=[], chats=new Map(), listeners={}, callbacks=[], controls=[];
+let paths=["D:/合同.png","D:/流水.xlsx"], version=0, slow=true;
+const part = name => [{text:"原文 "+name, kind:"OCR",label:"第 1 页",warning:""}];
+w.__TAURI_INTERNALS__={
+  metadata:{currentWebview:{label:"main"},currentWindow:{label:"main"}},
+  transformCallback(cb){return callbacks.push(cb)-1},
+  async invoke(cmd,p){
+    switch(cmd){
+      case "plugin:event|listen":listeners[p.event]=callbacks[p.handler];return p.handler;
+      case "model_status":return installed;
+      case "model_progress":return [16777216,20542732576,false,false,null];
+      case "test_source":probes.push(p.source); if(deny) throw "测试文件头部 · 下载入口 www.modelscope.cn · HTTP 403。请求被拒。"; if(p.source==="huggingface") throw "无法连接"; return;
+      case "install_model":installs.push(p);installed=true;return;
+      case "pick":return paths;
+      case "control":controls.push(p.action);return;
+      case "history":
+        if(p.action==="list")return Array.from(chats.values());
+        if(p.action==="save")chats.set(p.id,structuredClone(p.body));
+        if(p.action==="delete")chats.delete(p.id);
+        if(p.action==="read")return structuredClone(chats.get(p.id));
+        return;
+      case "recognize":{
+        if(p.path.endsWith(".bad"))throw new Error("格式无法解析");
+        const name=p.path.split("/").pop();
+        listeners["work-progress"]({payload:{stage:"全量 OCR",current:1,total:2,detail:"第 2 页"}});
+        if(slow)await new Promise(r=>{slow=r});
+        return {name,key:name+version,sections:part(name)};
+      }
+      case "read_source":return {sections:part(p.name)};
+      case "analyze":calls.push(p);return "**已核对**\n\n|金额|编号|\n|---|---|\n|120|甲|";
+      default:throw new Error(cmd);
+    }
+  }
+};
+const input=async s=>{const el=q("textarea");Object.getOwnPropertyDescriptor(w.HTMLTextAreaElement.prototype,"value").set.call(el,s);el.dispatchEvent(new w.Event("input",{bubbles:true}));await wait()};
+const send=async s=>{await input(s);await click(".send")};
+const remove='button[title="从会话移出"]';
+async function test(){
+  const file=fs.readdirSync("dist/assets").find(n=>/^index-.*\.js$/.test(n));
+  w.eval(fs.readFileSync("dist/assets/"+file,"utf8"));
+  await wait(180);
+  await click(".engine");
+  assert.equal(q("#model-source").value,"modelscope");
+  assert.equal(probes.length,0);
+  assert(q(".dialog .primary").textContent.includes("继续下载"));
+  await click('[data-testid="test-source"]');
+  assert(q(".dialog").textContent.includes("已读到模型首尾分段"));
+  const changeSource=async s=>{q("#model-source").value=s;q("#model-source").dispatchEvent(new w.Event("change",{bubbles:true}));await wait()};
+  await changeSource("huggingface");
+  await click('[data-testid="test-source"]');
+  assert(q(".error").textContent.includes("无法连接"));
+  await changeSource("modelscope");
+  assert(!q(".error"));
+  deny=true;
+  await click('[data-testid="test-source"]');
+  assert(q(".dialog .primary").textContent.includes("导入 GGUF"));
+  await click('[data-testid="copy-it"]');
+  assert(clipboard.includes("测试文件头部") && clipboard.includes("HTTP 403") && clipboard.includes("20542732575") && clipboard.includes("f4ffe03c"));
+  assert.equal(installs.length,0);
+  deny=false;
+  await click('[data-testid="test-source"]');
+  assert(!q('[data-testid="copy-it"]'));
+  assert.deepEqual(probes,["modelscope","huggingface","modelscope","modelscope"]);
+  console.log("PASS: blocked connection offers offline import and user-controlled diagnostics");
+  await click(".dialog .primary");
+  assert.equal(installs.length,1);
+  assert.equal(installs[0].source,"modelscope");
+  assert.equal(installs[0].local,false);
+  assert(q(".dialog").textContent.includes("已就绪"));
+  await click(".dialog .close");
+  console.log("PASS: default ModelScope, explicit testing, source change, error recovery, resume, install");
+  await click(".drop");
+  assert(q(".progress").textContent.includes("第 2 页"));
+  assert.equal(q("progress").value,1);
+  await click(".progress button");
+  await click(".progress button");
+  assert.deepEqual(controls,[0,1,0]);
+  slow();slow=false;await wait(100);
+  await click(".doc button");
+  assert(q(".source").textContent.includes("合同.png"));
+  await click(".preview button");
+  await send("核对所有资料");
+  assert.equal(calls[0].sources.length,2);
+  assert(q(".answer table"));
+  await click(".new");
+  assert(!q(".doc"));
+  await click("nav .item button");
+  assert(q(".answer table"));
+  paths=["D:/票据.csv"];
+  await click('button[title="添加文件"]');
+  await send("补充核对");
+  assert.equal(calls[1].sources.length,3);
+  assert(calls[1].past.includes("已核对"));
+  await click(remove);
+  version++;
+  paths=["D:/合同.png"];
+  await click('button[title="添加文件"]');
+  await send("查看新版");
+  assert.equal(calls[2].sources.length,3);
+  assert.equal(calls[2].past,"");
+  assert.equal(calls[2].sources[2][1],"合同.png1");
+  paths=["D:/错误.bad"];
+  await click('button[title="添加文件"]');
+  await input("未完整时禁止发送");
+  assert(q(".send").disabled);
+  assert(q(".doc.bad"));
+  console.log("PASS: OCR progress, pause/resume, preview, Markdown, restore, add/remove/replace, failed attachment guard");
+}
+test().catch(e=>{console.error(e);process.exitCode=1}).finally(()=>w.close());
+
