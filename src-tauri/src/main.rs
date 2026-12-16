@@ -5,6 +5,7 @@ mod document;
 mod formats;
 mod ocr;
 mod tools;
+mod tuning;
 mod update;
 mod work;
 fn main() {

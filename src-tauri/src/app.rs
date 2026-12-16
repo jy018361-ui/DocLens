@@ -66,14 +66,65 @@ fn lookup(name: String, key: String) -> Result<Source> {
     })
 }
 #[tauri::command]
+async fn performance(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Service>,
+    action: String,
+) -> Result<serde_json::Value, String> {
+    let result = async {
+        let mut guard = state
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("当前正在推理或测速，请稍后再试"))?;
+        let mut p = crate::tuning::load();
+        if action == "tune" {
+            guard.take();
+            let warm = p.warm;
+            p = tauri::async_runtime::spawn_blocking(move || crate::tuning::benchmark(app, warm))
+                .await??;
+        } else if action == "reset" {
+            guard.take();
+            p = crate::tuning::Profile::default();
+        } else if action == "toggle" {
+            p.warm = !p.warm;
+            if !p.warm {
+                guard.take();
+            }
+        } else if action == "unload" {
+            guard.take();
+        } else {
+            anyhow::ensure!(action == "status", "未知性能设置")
+        }
+        if matches!(action.as_str(), "tune" | "reset" | "toggle") {
+            crate::tuning::save(&p)?
+        }
+        Ok::<_, anyhow::Error>(serde_json::json!({"profile":p,"loaded":guard.is_some()}))
+    }
+    .await;
+    result.map_err(|e| format!("{e:#}"))
+}
+
+fn schedule_release(app: tauri::AppHandle, last_used: std::time::Instant) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(180)).await;
+        let state = app.state::<Service>();
+        let mut guard = state.lock().await;
+        if guard.as_ref().is_some_and(|s| s.last_used == last_used) {
+            guard.take();
+        }
+    });
+}
+
+#[tauri::command]
 async fn analyze(
     app: tauri::AppHandle,
     state: tauri::State<'_, Service>,
     sources: Vec<(String, String)>,
     task: String,
     past: String,
-) -> Result<String, String> {
+    session: String,
+) -> Result<serde_json::Value, String> {
     let mut guard = state.lock().await;
+    let profile = crate::tuning::load();
     let result = async {
         let docs = sources
             .into_iter()
@@ -91,15 +142,42 @@ async fn analyze(
             "存在未读取的文件，请检查原文"
         );
         crate::work::gate().await?;
-        if guard.is_none() {
+        let warm = profile.warm && guard.as_mut().is_some_and(|s| s.reusable(&session));
+        let start = std::time::Instant::now();
+        if !warm {
+            guard.take();
             crate::work::progress(Some(&app), "加载 Qwen", 0, 0, "本机 CPU 推理");
-            *guard = Some(Server::start(&root()).await?);
+            *guard = Some(Server::start(&root(), &profile, session).await?);
+        } else {
+            crate::work::progress(Some(&app), "复用本地模型", 0, 0, "准备资料");
         }
-        guard.as_ref().unwrap().run(&app, docs, &task, &past).await
+        let load_s = if warm {
+            0.0
+        } else {
+            start.elapsed().as_secs_f64()
+        };
+        let server = guard.as_ref().unwrap();
+        let before = server.counters().await;
+        let answer = server.run(&app, docs, &task, &past).await?;
+        let output_tokens = server.output_tokens(&answer).await;
+        let rates = if let Some(prev) = before {
+            server.counters().await.and_then(|v| v.delta(prev))
+        } else {
+            None
+        };
+        Ok::<_, anyhow::Error>(
+            serde_json::json!({"answer":answer,"stats":{"output_tokens":output_tokens,"load_s":load_s,"warm":warm,"rates":rates,"threads":profile.generation,"batch":profile.prompt}}),
+        )
     };
     let answer =
         tokio::select! {r=result=>r,_=crate::work::interrupt()=>Err(anyhow::anyhow!("已取消分析"))};
-    guard.take();
+    if answer.is_ok() && profile.warm {
+        let now = std::time::Instant::now();
+        guard.as_mut().unwrap().last_used = now;
+        schedule_release(app.clone(), now);
+    } else {
+        guard.take();
+    }
     answer.map_err(|e| format!("{e:#}"))
 }
 #[tauri::command]
@@ -214,6 +292,7 @@ pub fn run() {
             crate::update::software_update,
             model_status,
             analyze,
+            performance,
             release,
             export,
             crate::install::model_progress,

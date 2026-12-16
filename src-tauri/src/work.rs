@@ -13,6 +13,9 @@ static ACTION: AtomicU8 = AtomicU8::new(0);
 pub fn control(action: u8) {
     ACTION.store(action, SeqCst)
 }
+pub fn cancelled() -> bool {
+    ACTION.load(SeqCst) == 2
+}
 pub fn check() -> Result<()> {
     while ACTION.load(SeqCst) == 1 {
         std::thread::sleep(Duration::from_millis(100));

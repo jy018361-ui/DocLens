@@ -7,7 +7,7 @@ w.HTMLElement.prototype.scrollIntoView = () => {};
 const wait = (ms=45)=>new Promise(resolve=>setTimeout(resolve,ms));
 const q = s=>w.document.querySelector(s);
 const click = async s=>{assert(q(s)&&!q(s).disabled,s);q(s).click();await wait()};
-let installed=false, deny=false, clipboard="";
+let installed=false, deny=false, clipboard="",tuned=false;
 Object.defineProperty(w.navigator,"clipboard",{value:{writeText:async t=>{clipboard=t}}});
 const probes=[], installs=[],updates=[];
 const calls=[], chats=new Map(), listeners={}, callbacks=[], controls=[];
@@ -25,6 +25,10 @@ w.__TAURI_INTERNALS__={
         return {version:"0.3.0",ready,source:p.action==="startup"?"":"D:/shared",message:ready?"更新已就绪":"已是最新版本"}
       }
       case "model_status":return installed;
+      case "release":return;
+      case "performance":
+        if(p.action==="tune"){tuned=true;await wait(70)}
+        return {loaded:false,profile:{warm:true,generation:4,prompt:tuned?8:4,scores:tuned?[{threads:4,generation:25,prompt:36},{threads:8,generation:23,prompt:41}]:[]}};
       case "model_progress":return [16777216,20542732576,false,false,null];
       case "test_source":probes.push(p.source); if(deny) throw "测试文件头部 · 下载入口 www.modelscope.cn · HTTP 403。请求被拒。"; if(p.source==="huggingface") throw "无法连接"; return;
       case "install_model":installs.push(p);installed=true;return;
@@ -44,7 +48,7 @@ w.__TAURI_INTERNALS__={
         return {name,key:name+version,sections:part(name)};
       }
       case "read_source":return {sections:part(p.name)};
-      case "analyze":calls.push(p);return "**已核对**\n\n|金额|编号|\n|---|---|\n|120|甲|";
+      case "analyze":calls.push(p);return {answer:"**已核对**\n\n|金额|编号|\n|---|---|\n|120|甲|",stats:{output_tokens:20,load_s:0,warm:true,batch:8,threads:4,rates:{prompt_tokens:80,prompt_s:2,generation_tokens:100,generation_s:4}}};
       default:throw new Error(cmd);
     }
   }
@@ -102,6 +106,10 @@ async function test(){
   assert.equal(installs[0].source,"gitcode");assert.equal(installs[0].lanes,4);
   assert.equal(installs[0].local,false);
   assert(q(".dialog").textContent.includes("已就绪"));
+  await click('[data-testid="tune"]');
+  await wait(160);
+  assert(tuned&&q(".dialog table").textContent.includes("41.0"));
+  assert(q(".dialog").textContent.includes("读入 8 线程"));
   await click(".dialog .close");
   console.log("PASS: default GitCode / 4 lanes, AtomGit, explicit testing, source change, error recovery, resume, install");
   await click(".drop");
@@ -109,13 +117,16 @@ async function test(){
   assert.equal(q("progress").value,1);
   await click(".progress button");
   await click(".progress button");
-  assert.deepEqual(controls,[0,1,0]);
+  assert.deepEqual(controls,[0,0,1,0]);
   slow();slow=false;await wait(100);
   await click(".doc button");
   assert(q(".source").textContent.includes("合同.png"));
   await click(".preview button");
   await send("核对所有资料");
   assert.equal(calls[0].sources.length,2);
+  assert(calls[0].session&&q("details summary").textContent.includes("25.0 token/s"));
+  assert(q("details").textContent.includes("整轮"));
+  console.log("PASS: benchmark settings, selected thread counts, per-turn timing");
   assert(q(".answer table"));
   await click(".new");
   assert(!q(".doc"));

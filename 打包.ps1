@@ -22,7 +22,7 @@ if($Release){
 New-Item -ItemType Directory -Force -Path portable/assets,portable/llama,portable/models | Out-Null
 Copy-Item "src-tauri/target/$profileName/doclens.exe" portable/DocLens.exe -Force
 Copy-Item assets/*.onnx,assets/onnxruntime*.dll portable/assets -Force
-Copy-Item assets/llama/*.dll,assets/llama/llama-server.exe,assets/llama/LICENSE* portable/llama -Force
+Copy-Item assets/llama/*.dll,assets/llama/llama-server.exe,assets/llama/llama-bench.exe,assets/llama/LICENSE* portable/llama -Force
 Copy-Item 使用说明.txt portable -Force
 $files = 'portable/DocLens.exe','portable/assets','portable/llama','portable/使用说明.txt'
 Compress-Archive -Path $files -DestinationPath DocLens-Windows-x64.zip -Force

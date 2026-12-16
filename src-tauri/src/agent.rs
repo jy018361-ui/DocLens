@@ -24,6 +24,8 @@ use std::sync::Arc;
 pub const MODEL: &str = "Qwen3.6-35B-A3B-Q4_K_M.gguf";
 pub struct Server {
     child: Child,
+    pub session: String,
+    pub last_used: std::time::Instant,
     url: String,
     key: String,
 }
@@ -41,7 +43,35 @@ fn http() -> Result<reqwest::Client> {
         .build()?)
 }
 impl Server {
-    pub async fn start(base: &Path) -> Result<Self> {
+    pub fn reusable(&mut self, session: &str) -> bool {
+        self.session == session
+            && self.last_used.elapsed() < Duration::from_secs(180)
+            && matches!(self.child.try_wait(), Ok(None))
+    }
+    pub async fn output_tokens(&self, answer: &str) -> Option<usize> {
+        count_tokens(&http().ok()?, &self.url, &self.key, answer).await
+    }
+    pub async fn counters(&self) -> Option<crate::tuning::Counters> {
+        let body = http()
+            .ok()?
+            .get(format!("{}/metrics", self.url))
+            .bearer_auth(&self.key)
+            .timeout(Duration::from_millis(1200))
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .text()
+            .await
+            .ok()?;
+        crate::tuning::Counters::parse(&body)
+    }
+    pub async fn start(
+        base: &Path,
+        profile: &crate::tuning::Profile,
+        session: String,
+    ) -> Result<Self> {
         let model = base.join("models").join(MODEL);
         ensure!(
             model.is_file(),
@@ -76,7 +106,13 @@ impl Server {
                 "-np",
                 "1",
                 "-t",
-                "4",
+                &profile.generation.to_string(),
+                "-tb",
+                &profile.prompt.to_string(),
+                "--metrics",
+                "--cache-ram",
+                "256",
+                "--cache-prompt",
                 "--jinja",
                 "--reasoning",
                 "off",
@@ -87,7 +123,13 @@ impl Server {
             .stderr(Stdio::null())
             .spawn()
             .context("无法启动本地 llama-server")?;
-        let mut s = Self { child, url, key };
+        let mut s = Self {
+            child,
+            url,
+            key,
+            session,
+            last_used: std::time::Instant::now(),
+        };
         let c = http()?;
         for _ in 0..300 {
             if let Some(code) = s.child.try_wait()? {
@@ -221,6 +263,58 @@ fn context(docs: &[Source]) -> (Vec<String>, String) {
     }
     (parts, catalog)
 }
+// Repack adjacent source blocks only when the local tokenizer confirms room
+// for the user prompt, conversation, tool definitions and the answer.
+fn coalesce(parts: &[String], counts: &[usize], limit: usize) -> Vec<String> {
+    let mut merged = Vec::<String>::new();
+    let mut used = 0usize;
+    for (part, &tokens) in parts.iter().zip(counts) {
+        if let Some(last) = merged
+            .last_mut()
+            .filter(|_| used.saturating_add(tokens) <= limit)
+        {
+            last.push_str(part);
+            used += tokens;
+        } else {
+            merged.push(part.clone());
+            used = tokens;
+        }
+    }
+    merged
+}
+async fn count_tokens(client: &reqwest::Client, url: &str, key: &str, text: &str) -> Option<usize> {
+    let res = client
+        .post(format!("{url}/tokenize"))
+        .bearer_auth(key)
+        .timeout(Duration::from_secs(2))
+        .json(&json!({"content":text,"add_special":false,"parse_special":false}))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json::<serde_json::Value>()
+        .await
+        .ok()?;
+    let n = res.get("tokens")?.as_array()?.len();
+    (n > 0).then_some(n)
+}
+async fn compact(url: &str, key: &str, parts: &[String], common: String) -> Option<Vec<String>> {
+    if parts.len() < 2 || parts.len() > 512 {
+        return None;
+    }
+    let client = http().ok()?;
+    let mut costs = Vec::new();
+    for text in std::iter::once(&common).chain(parts) {
+        work::gate().await.ok()?;
+        costs.push(count_tokens(&client, url, key, text).await? + 4);
+    }
+    Some(coalesce(
+        parts,
+        &costs[1..],
+        3000usize.saturating_sub(costs[0]),
+    ))
+}
 async fn analyze(
     url: &str,
     key: &str,
@@ -253,6 +347,19 @@ async fn analyze(
         .rev()
         .collect::<String>();
     let scope = catalog.chars().take(600).collect::<String>();
+    if parts.len() > 1 {
+        work::progress(
+            app,
+            "核算上下文",
+            0,
+            0,
+            "按本机模型的实际 token 数合并相邻段落",
+        );
+        if let Some(packed) = compact(url, key, &parts, format!("{scope}\n{history}\n{task}")).await
+        {
+            parts = packed
+        }
+    }
     let mut hasher = sha2::Sha256::new();
     use sha2::Digest;
     for doc in docs.iter() {
@@ -275,10 +382,17 @@ async fn analyze(
                 "仅提取本段相关事实与依据，保留文件名及页表编号，压缩至约300字，勿因本段缺失作全局判断"
             };
             work::gate().await?;
-            let prompt = format!(
-                "本会话目录（可调用 list 查看全部）\n{scope}\n近期对话：\n{history}\n用户本轮要求：{task}\n阶段：{stage}（{}/{total}）\n资料：\n{data}",
-                i + 1
-            );
+            // Keep the unchanged document prefix reusable for follow-ups.
+            let prompt = if total == 1 && !merging {
+                format!(
+                    "本会话目录（可调用 list 查看全部）\n{scope}\n资料开始\n{data}\n资料结束\n近期对话：\n{history}\n用户本轮要求：{task}\n阶段：{stage}"
+                )
+            } else {
+                format!(
+                    "本会话目录（可调用 list 查看全部）\n{scope}\n近期对话：\n{history}\n用户本轮要求：{task}\n阶段：{stage}（{}/{total}）\n资料：\n{data}",
+                    i + 1
+                )
+            };
             let ck = format!("answer02:{id}:{}", hash(prompt.as_bytes()));
             let label = if merging {
                 "汇总核对"
@@ -338,6 +452,14 @@ fn example(t: &str) -> Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repack_preserves_sources_and_order() {
+        let data = vec!["甲\n".to_owned(), "乙\n".to_owned(), "丙\n".to_owned()];
+        let merged = coalesce(&data, &[600, 800, 1200], 1500);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged.concat(), data.concat());
+        assert_eq!(coalesce(&data, &[600, 800, 1200], 0), data);
+    }
     #[test]
     fn lossless() {
         let t = "银行流水123\n".repeat(1200);

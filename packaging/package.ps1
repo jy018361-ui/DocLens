@@ -16,7 +16,7 @@ Copy-Item -LiteralPath 'packaging/公司内网部署说明.txt' -Destination "$o
 foreach($name in 'PP-OCRv6_rec_small.onnx','PP-OCRv6_det_small.onnx','slanet-plus.onnx','onnxruntime.dll','onnxruntime_providers_shared.dll'){
  Copy-Item -LiteralPath "assets/$name" -Destination "$root/assets"
 }
-foreach($name in 'llama-server.exe','llama-server-impl.dll','llama.dll','llama-common.dll','libomp.dll','mtmd.dll','ggml.dll','ggml-base.dll','LICENSE-LLVM-OpenMP'){
+foreach($name in 'llama-server.exe','llama-server-impl.dll','llama-bench.exe','llama-bench-impl.dll','llama.dll','llama-common.dll','libomp.dll','mtmd.dll','ggml.dll','ggml-base.dll','LICENSE-LLVM-OpenMP'){
  Copy-Item -LiteralPath "assets/llama/$name" -Destination "$root/llama"
 }
 Copy-Item 'assets/llama/ggml-cpu-*.dll' "$root/llama"

@@ -44,6 +44,7 @@ import {
 import { presets } from "./templates";
 import { Installer } from "./Installer";
 import { Updates } from "./Updates";
+import { Speed, Times, type Stats, type Perf } from "./Speed";
 import "./style.css";
 
 type Part = { label: string; kind: string; text: string; warning: string };
@@ -61,6 +62,7 @@ type Turn = {
   files: string[];
   keys: string[];
   pending?: boolean;
+  stats?: Stats;
 };
 type Chat = { id: string; title: string; docs: Doc[]; turns: Turn[] };
 type Summary = { id: string; title: string; updated: number };
@@ -414,9 +416,27 @@ function App() {
   useEffect(() => {
     end.current?.scrollIntoView({ block: "end" });
   }, [chat.turns, chat.id]);
+  async function tune() {
+    if (!begin("测速")) throw Error("请先完成当前任务");
+    open("");
+    try {
+      await invoke("control", { action: 0 });
+      const result = await invoke<Perf>("performance", { action: "tune" });
+      show("测速完成，已应用推荐线程数");
+      open("model");
+      return result;
+    } catch (e) {
+      show(String(e));
+      throw e;
+    } finally {
+      finish();
+    }
+  }
+  const unload = () => invoke("release").catch(() => {});
   async function restore(id: string) {
     if (!begin("恢复")) return;
     try {
+      if (id !== chat.id) await unload();
       const c = await hist<Chat>("read", id);
       for (const d of c.docs)
         if (d.key) {
@@ -443,6 +463,7 @@ function App() {
   }
   function reset() {
     if (lock.current) return;
+    void unload();
     setChat(empty());
     setTask("");
     select("");
@@ -465,6 +486,7 @@ function App() {
       return;
     }
     if (!begin("分析")) return;
+    const started = performance.now();
     const turn: Turn = {
       q: q.trim(),
       a: "",
@@ -494,12 +516,20 @@ function App() {
         .join("\n");
       let result;
       try {
-        const a = await invoke<string>("analyze", {
+        const { answer, stats } = await invoke<{
+          answer: string;
+          stats: Omit<Stats, "elapsed">;
+        }>("analyze", {
+          session: chat.id,
           sources: docs.map((d) => [d.name, d.key]),
           task: turn.q,
           past,
         });
-        result = changed({ a, pending: false });
+        result = changed({
+          a: answer,
+          stats: { ...stats, elapsed: (performance.now() - started) / 1000 },
+          pending: false,
+        });
       } catch (e) {
         result = changed({ pending: false, error: String(e) });
       }
@@ -523,6 +553,7 @@ function App() {
   }
   async function remove(d: Doc) {
     if (lock.current) return;
+    void unload();
     const c = { ...chat, docs: docs.filter((x) => x !== d) };
     if (!c.docs.length && !c.turns.length) {
       await hist("delete", chat.id);
@@ -759,6 +790,7 @@ function App() {
                         {t.a}
                       </Markdown>
                     </div>
+                    {t.stats && <Times stats={t.stats} />}
                     {outputs(t.a, chat.title + "_" + (i + 1), show)}
                   </>
                 )}
@@ -796,17 +828,19 @@ function App() {
                       {prog.current} / {prog.total}
                     </small>
                   )}
-                  <button
-                    onClick={async () => {
-                      await invoke("control", { action: paused ? 0 : 1 });
-                      pause(!paused);
-                    }}
-                    disabled={stop.current}
-                    title="当前计算步骤结束后生效"
-                  >
-                    {paused ? <Play /> : <Pause />}
-                    {paused ? "继续" : "暂停"}
-                  </button>
+                  {busy !== "测速" && (
+                    <button
+                      onClick={async () => {
+                        await invoke("control", { action: paused ? 0 : 1 });
+                        pause(!paused);
+                      }}
+                      disabled={stop.current}
+                      title="当前计算步骤结束后生效"
+                    >
+                      {paused ? <Play /> : <Pause />}
+                      {paused ? "继续" : "暂停"}
+                    </button>
+                  )}
                   <button
                     onClick={() => {
                       stop.current = true;
@@ -886,7 +920,7 @@ function App() {
           松开以添加到当前会话
         </div>
       )}
-      {modal && (
+      {modal && busy !== "测速" && (
         <div
           className="shade"
           onMouseDown={(e) => {
@@ -902,7 +936,10 @@ function App() {
                 <h2>本地模型</h2>
                 <p>Qwen3.6-35B-A3B · Q4_K_M</p>
                 {model ? (
-                  <p>本地模型已就绪，提问时自动加载。</p>
+                  <>
+                    <p>本地模型已就绪，提问时自动加载。</p>
+                    <Speed busy={!!busy} tune={tune} />
+                  </>
                 ) : (
                   <Installer refresh={refresh} />
                 )}

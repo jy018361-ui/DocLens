@@ -1,0 +1,178 @@
+import { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+type Score = { threads: number; prompt: number; generation: number };
+export type Perf = {
+  loaded: boolean;
+  profile: {
+    warm: boolean;
+    prompt: number;
+    generation: number;
+    scores: Score[];
+  };
+};
+export type Stats = {
+  elapsed: number;
+  output_tokens: number | null;
+  load_s: number;
+  warm: boolean;
+  threads: number;
+  batch: number;
+  rates: null | {
+    prompt_s: number;
+    generation_s: number;
+    prompt_tokens: number;
+    generation_tokens: number;
+  };
+};
+const speed = (tokens: number, s: number) =>
+  s > 0 ? (tokens / s).toFixed(1) + " token/s" : "—";
+export function Times({ stats: s }: { stats: Stats }) {
+  const r = s.rates;
+  return (
+    <details className="text-xs text-slate-500 my-3 leading-6">
+      <summary className="cursor-pointer">
+        本轮用时 {s.elapsed.toFixed(1)} 秒　
+        {s.output_tokens
+          ? "整轮 " + speed(s.output_tokens, s.elapsed) + "　"
+          : ""}
+        {s.warm ? "已复用模型" : "加载 " + s.load_s.toFixed(1) + " 秒"}
+        {r ? "　生成 " + speed(r.generation_tokens, r.generation_s) : ""}
+      </summary>
+      {s.output_tokens && (
+        <div>
+          最终回答 {s.output_tokens} token · 整轮速度按最终回答除以总用时计算
+        </div>
+      )}
+      {r ? (
+        <div>
+          <div>
+            读入 {r.prompt_tokens} token · {r.prompt_s.toFixed(1)} 秒 ·{" "}
+            {speed(r.prompt_tokens, r.prompt_s)} · {s.batch} 线程
+          </div>
+          <div>
+            生成 {r.generation_tokens} token · {r.generation_s.toFixed(1)} 秒 ·{" "}
+            {speed(r.generation_tokens, r.generation_s)} · {s.threads} 线程
+          </div>
+          <div>
+            引擎统计含分段摘要和工具调用。总用时从点击发送算起，含模型加载、读入与汇总。
+          </div>
+        </div>
+      ) : (
+        <div>此轮未取得完整的引擎分项计数。</div>
+      )}
+    </details>
+  );
+}
+export function Speed({
+  busy,
+  tune,
+}: {
+  busy: boolean;
+  tune: () => Promise<Perf>;
+}) {
+  const [info, set] = useState<Perf>(),
+    [error, warn] = useState(""),
+    [action, enter] = useState("");
+  async function run(a: string) {
+    enter(a);
+    warn("");
+    try {
+      set(
+        a === "tune"
+          ? await tune()
+          : await invoke<Perf>("performance", { action: a }),
+      );
+    } catch (e) {
+      warn(String(e));
+    } finally {
+      enter("");
+    }
+  }
+  useEffect(() => {
+    void run("status");
+  }, []);
+  const p = info?.profile,
+    blocked = busy || !!action;
+  return (
+    <div className="my-4">
+      <div className="rounded-lg bg-teal-50 p-3">
+        <b>本机 CPU 调优</b>
+        {p && (
+          <div>
+            读入 {p.prompt} 线程 · 生成 {p.generation} 线程 ·{" "}
+            {info?.loaded ? "模型已加载" : "按需加载"}
+          </div>
+        )}
+      </div>
+      <p className="text-sm">
+        使用已安装的模型和合成
+        token，比较不同线程数下的读入与生成速度，完成后自动应用。建议接通电源，关闭其他高负载程序。测速期间可停止。
+      </p>
+      {p && p.scores.length > 0 && (
+        <table className="w-full text-center text-sm mb-3">
+          <thead>
+            <tr>
+              <th>CPU 线程</th>
+              <th>读入 token/s</th>
+              <th>生成 token/s</th>
+            </tr>
+          </thead>
+          <tbody>
+            {p.scores.map((s) => (
+              <tr key={s.threads}>
+                <td>{s.threads}</td>
+                <td
+                  className={
+                    s.threads === p.prompt ? "font-bold text-teal-700" : ""
+                  }
+                >
+                  {s.prompt.toFixed(1)}
+                </td>
+                <td
+                  className={
+                    s.threads === p.generation ? "font-bold text-teal-700" : ""
+                  }
+                >
+                  {s.generation.toFixed(1)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      <div className="row flex-wrap">
+        <button
+          className="primary"
+          data-testid="tune"
+          disabled={blocked}
+          onClick={() => run("tune")}
+        >
+          {action === "tune" ? "测速中…" : "一键测速调优"}
+        </button>
+        <button disabled={blocked} onClick={() => run("reset")}>
+          恢复默认
+        </button>
+        {info?.loaded && (
+          <button disabled={blocked} onClick={() => run("unload")}>
+            释放内存
+          </button>
+        )}
+      </div>
+      {p && (
+        <label className="row mt-4 text-sm cursor-pointer">
+          <input
+            type="checkbox"
+            className="accent-teal-700"
+            style={{ width: "auto", margin: 0 }}
+            checked={p.warm}
+            disabled={blocked}
+            onChange={() => run("toggle")}
+          />
+          同一会话保留模型 3 分钟，加快追问
+        </label>
+      )}
+
+      {error && <p className="error">{error}</p>}
+    </div>
+  );
+}

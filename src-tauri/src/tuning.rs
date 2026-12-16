@@ -1,0 +1,281 @@
+use crate::{agent::MODEL, app::root, work};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{BufRead, BufReader},
+    os::windows::process::CommandExt,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy)]
+pub struct Score {
+    threads: usize,
+    prompt: f64,
+    generation: f64,
+}
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Profile {
+    pub generation: usize,
+    pub prompt: usize,
+    pub warm: bool,
+    scores: Vec<Score>,
+}
+fn capacity() -> usize {
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .min(12)
+}
+fn choices(max: usize) -> Vec<usize> {
+    let mut v = vec![2, 4, 6, 8, max];
+    v.retain(|n| *n <= max);
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+fn slot() -> String {
+    format!("cpu:13361:Q4KM:{}", capacity())
+}
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            generation: capacity().min(4),
+            prompt: capacity().min(4),
+            warm: true,
+            scores: vec![],
+        }
+    }
+}
+pub fn load() -> Profile {
+    work::data()
+        .ok()
+        .and_then(|c| work::get(&c, &slot()))
+        .and_then(|s| serde_json::from_str::<Profile>(&s).ok())
+        .filter(|p| {
+            [p.prompt, p.generation]
+                .iter()
+                .all(|n| (1..=capacity()).contains(n))
+        })
+        .unwrap_or_default()
+}
+pub fn save(profile: &Profile) -> Result<()> {
+    work::put(&work::data()?, &slot(), &serde_json::to_string(profile)?)
+}
+#[derive(Deserialize)]
+struct Sample {
+    n_threads: usize,
+    n_prompt: usize,
+    n_gen: usize,
+    avg_ts: f64,
+}
+fn best(rows: &[Score], speed: impl Fn(&Score) -> f64) -> usize {
+    let peak = rows.iter().map(&speed).fold(0., f64::max);
+    // Prefer fewer threads when performance is close.
+    rows.iter()
+        .filter(|r| speed(r) >= peak * 0.97)
+        .map(|r| r.threads)
+        .min()
+        .unwrap()
+}
+fn recommend(list: &[usize], samples: &[Sample], warm: bool) -> Result<Profile> {
+    let mut rows = Vec::new();
+    for &threads in list {
+        let find = |p, g| {
+            samples
+                .iter()
+                .find(|s| {
+                    s.n_threads == threads
+                        && s.n_prompt == p
+                        && s.n_gen == g
+                        && s.avg_ts.is_finite()
+                        && s.avg_ts > 0.
+                })
+                .map(|s| s.avg_ts)
+                .context("测速结果不完整，仍保留原设置")
+        };
+        rows.push(Score {
+            threads,
+            prompt: find(256, 0)?,
+            generation: find(0, 64)?,
+        });
+    }
+    ensure!(!rows.is_empty(), "没有可用的测速结果");
+    Ok(Profile {
+        generation: best(&rows, |r| r.generation),
+        prompt: best(&rows, |r| r.prompt),
+        warm,
+        scores: rows,
+    })
+}
+pub fn benchmark(app: tauri::AppHandle, warm: bool) -> Result<Profile> {
+    let dir = root();
+    let model = dir.join("models").join(MODEL);
+    ensure!(
+        model.metadata().is_ok_and(|m| m.len() == 20542732576),
+        "请先安装完整的指定 GGUF 模型"
+    );
+    let list = choices(capacity());
+    let threads = list
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let total = list.len() * 2;
+    work::progress(
+        Some(&app),
+        "本机测速",
+        0,
+        total,
+        "加载已安装的模型，不读取业务资料",
+    );
+    let mut proc = Command::new(dir.join("llama/llama-bench.exe"))
+        .arg("-m")
+        .arg(&model)
+        .args([
+            "-ngl", "0", "-p", "256", "-n", "64", "-r", "2", "-t", &threads, "-o", "jsonl",
+        ])
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("无法启动 llama-bench，请检查程序文件")?;
+    let stdout = proc.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut rows = vec![];
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(s) = serde_json::from_str::<Sample>(&line) {
+                let kind = if s.n_gen > 0 { "生成" } else { "读入" };
+                work::progress(
+                    Some(&app),
+                    "本机测速",
+                    rows.len() + 1,
+                    total,
+                    &format!("{} 线程 · {kind} {:.1} token/s", s.n_threads, s.avg_ts),
+                );
+                rows.push(s)
+            }
+        }
+        rows
+    });
+    let begin = Instant::now();
+    let status = loop {
+        if work::cancelled() || begin.elapsed() > Duration::from_secs(1200) {
+            let _ = proc.kill();
+            let _ = proc.wait();
+            let _ = reader.join();
+            if work::cancelled() {
+                bail!("已停止测速，原设置保留")
+            }
+            bail!("测速超时，原设置保留")
+        }
+        match proc.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(150)),
+            Err(e) => {
+                let _ = proc.kill();
+                let _ = proc.wait();
+                bail!("{e}")
+            }
+        }
+    };
+    let samples = reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("读取测速结果失败"))?;
+    ensure!(
+        status.success(),
+        "测速未完成，请检查内存和模型文件，原设置保留"
+    );
+    ensure!(!work::cancelled(), "已停止测速");
+    recommend(&list, &samples, warm)
+}
+
+#[derive(Clone, Copy)]
+pub struct Counters {
+    prompt: f64,
+    prompt_s: f64,
+    gen_n: f64,
+    gen_s: f64,
+}
+#[derive(Serialize, Debug)]
+pub struct Rates {
+    prompt_s: f64,
+    generation_s: f64,
+    prompt_tokens: u64,
+    generation_tokens: u64,
+}
+impl Counters {
+    pub fn parse(s: &str) -> Option<Self> {
+        let get = |name: &str| {
+            s.lines().find_map(|line| {
+                let mut parts = line.split_ascii_whitespace();
+                if parts.next()? != name {
+                    return None;
+                }
+                parts
+                    .next()?
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|x| x.is_finite() && *x >= 0.)
+            })
+        };
+        Some(Self {
+            prompt: get("llamacpp:prompt_tokens_total")?,
+            prompt_s: get("llamacpp:prompt_seconds_total")?,
+            gen_n: get("llamacpp:tokens_predicted_total")?,
+            gen_s: get("llamacpp:tokens_predicted_seconds_total")?,
+        })
+    }
+    pub fn delta(self, prev: Self) -> Option<Rates> {
+        if self.prompt < prev.prompt
+            || self.gen_n <= prev.gen_n
+            || self.gen_s <= prev.gen_s
+            || self.prompt_s < prev.prompt_s
+        {
+            return None;
+        }
+        Some(Rates {
+            prompt_s: self.prompt_s - prev.prompt_s,
+            generation_s: self.gen_s - prev.gen_s,
+            prompt_tokens: (self.prompt - prev.prompt) as u64,
+            generation_tokens: (self.gen_n - prev.gen_n) as u64,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn independent_threads_and_partial_results() -> Result<()> {
+        assert_eq!(choices(8), vec![2, 4, 6, 8]);
+        let mut samples = vec![];
+        for (threads, pp, tg) in [(2, 10., 11.), (4, 18., 20.), (8, 32., 20.5)] {
+            for (n_prompt, n_gen, avg_ts) in [(256, 0, pp), (0, 64, tg)] {
+                samples.push(Sample {
+                    n_threads: threads,
+                    n_prompt,
+                    n_gen,
+                    avg_ts,
+                })
+            }
+        }
+        let p = recommend(&[2, 4, 8], &samples, false)?;
+        assert_eq!((p.prompt, p.generation, p.warm), (8, 4, false));
+        samples.pop();
+        assert!(recommend(&[2, 4, 8], &samples, false).is_err());
+        Ok(())
+    }
+    #[test]
+    fn only_measure_current_turn() {
+        let counters = |n| {
+            Counters::parse(&format!("llamacpp:prompt_tokens_total {n}\nllamacpp:prompt_seconds_total 1.5\nllamacpp:tokens_predicted_total {n}\nllamacpp:tokens_predicted_seconds_total {}",n as f64/20.)).unwrap()
+        };
+        let rate = counters(90).delta(counters(30)).unwrap();
+        assert_eq!(rate.generation_tokens, 60);
+        assert_eq!(rate.generation_s, 3.);
+        assert!(counters(30).delta(counters(90)).is_none());
+        assert!(Counters::parse("unavailable").is_none());
+    }
+}
