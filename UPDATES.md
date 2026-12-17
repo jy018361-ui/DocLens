@@ -11,6 +11,7 @@
 ## 本地依赖
 
 - 将已验收便携包中的 assets、llama 分别放入项目的 assets、assets/llama。资源版本见 [第三方说明](packaging/notices/README.txt)。
+- 计算引擎使用 [DuckDB CLI v2.0.1 Windows amd64](https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-windows-amd64.zip)。下载 ZIP 的 SHA-256 为 `9df372514a06e9edbdca294cc43fdfbfc4e80799c8292d0964239cfcbb8718cf`。解压到 `assets/duckdb.exe`，正式打包会再核对可执行文件的 SHA-256。升级版本需同步更新白名单、许可证并重跑全表测试。
 - 准备自制演示文件 assets/sample.png 和两页的 assets/sample.pdf，每页均包含合同、备注和金额 12800。完整格式测试可安装 PyMuPDF、python-docx、python-pptx、openpyxl、Pillow 后运行 python packaging/fixtures.py。请只使用模拟资料。
 - 准备 MSVC x64 可再发行库、打包脚本指定的 ONNX Runtime 许可证、Tauri NSIS 和经过微软签名的 WebView2 x64 离线安装程序。具体目录见 [打包脚本](packaging/package.ps1)。
 - 运行 npm ci，再使用 PowerShell 7 执行下方命令。
@@ -20,6 +21,8 @@
 ```
 
 脚本会构建前后端，生成便携包、安装程序、签名清单和校验值，并在独立目录验收。正式发布请同步 src-tauri/Cargo.toml 与 src-tauri/tauri.conf.json 版本，更新 Cargo.lock 及随包说明，确保版本逐次递增。
+
+可用 PowerShell 7 运行 `./packaging/benchmark.ps1 -From 0.3.3`。在独立临时目录解压两版便携包，测量首次解压、重开、本机不存在的共享目录及旧版安装新包四种情况。脚本只对带有测试标记的临时副本启用自动退出，不接触用户安装目录。外部计时起点是脚本发起进程启动，环境变量传入时间戳。自动更新场景包含旧进程解包和重启耗时。首次解压不等于操作系统冷启动。测量结束后可清理本次脚本输出的临时目录。
 
 ## 签名与发布
 

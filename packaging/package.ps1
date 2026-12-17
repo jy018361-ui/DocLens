@@ -13,7 +13,8 @@ New-Item -ItemType Directory -Force -Path $out,$root,"$root/assets","$root/llama
 Copy-Item -LiteralPath 'src-tauri/target/release/doclens.exe' -Destination "$root/DocLens.exe"
 Copy-Item -LiteralPath 'packaging/使用说明.txt','packaging/公司内网部署说明.txt' -Destination $root
 Copy-Item -LiteralPath 'packaging/公司内网部署说明.txt' -Destination "$out/DocLens-$version-公司内网部署说明.txt" -Force
-foreach($name in 'PP-OCRv6_rec_small.onnx','PP-OCRv6_det_small.onnx','slanet-plus.onnx','onnxruntime.dll','onnxruntime_providers_shared.dll'){
+if ((Get-FileHash -LiteralPath assets/duckdb.exe).Hash -ne 'B2B1E558A07C2A5978D01B52B1738B1573019B79B701E497A1A11631324CD924'){throw 'DuckDB 校验失败'}
+foreach($name in 'duckdb.exe','PP-OCRv6_rec_small.onnx','PP-OCRv6_det_small.onnx','slanet-plus.onnx','onnxruntime.dll','onnxruntime_providers_shared.dll'){
  Copy-Item -LiteralPath "assets/$name" -Destination "$root/assets"
 }
 foreach($name in 'llama-server.exe','llama-server-impl.dll','llama-bench.exe','llama-bench-impl.dll','llama.dll','llama-common.dll','libomp.dll','mtmd.dll','ggml.dll','ggml-base.dll','LICENSE-LLVM-OpenMP'){

@@ -820,9 +820,10 @@ dependencies = [
 
 [[package]]
 name = "doclens"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "calamine",
  "chrono",
  "csv",
@@ -844,6 +845,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "tempfile",
  "tiff",
  "tokio",
  "uuid",
@@ -3369,6 +3371,7 @@ version = "0.96.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd1746025420e17b5d62528b930e550e016e857038794d74e169018126ef3d14"
 dependencies = [
+ "tempfile",
  "zip 7.4.0",
 ]
 

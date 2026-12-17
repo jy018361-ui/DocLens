@@ -13,12 +13,27 @@ pub const FORMATS: &[&str] = &[
     "png", "jpg", "jpeg", "bmp", "webp", "tif", "tiff", "pdf", "docx", "pptx", "xlsx", "xlsm",
     "xls", "xlsb", "ods", "txt", "md", "log", "csv", "tsv", "json", "xml", "zip",
 ];
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct Index {
+    pub row: usize,
+    pub col: usize,
+    pub rows: usize,
+    pub types: Vec<String>,
+    pub originals: std::collections::BTreeMap<String, String>,
+    pub image: String,
+    pub dimensions: [u32; 2],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub positions: Vec<u64>,
+}
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct Section {
     pub label: String,
     pub kind: String,
     pub text: String,
     pub warning: String,
+    #[serde(default)]
+    pub index: Index,
 }
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Source {
@@ -62,6 +77,7 @@ impl Reader<'_> {
             kind: kind.into(),
             text,
             warning: warning.into(),
+            index: Index::default(),
         })
     }
     fn picture(&mut self, img: RgbImage, label: &str, n: usize, total: usize) -> Result<()> {
@@ -71,6 +87,21 @@ impl Reader<'_> {
         hasher.update(img.height().to_le_bytes());
         hasher.update(img.as_raw());
         let key = format!("img02:{:x}", hasher.finalize());
+        let dims = [img.width(), img.height()];
+        let thumb = format!("thumb:{key}");
+        if work::get(&self.c, &thumb).is_none() {
+            use base64::Engine as _;
+            let small =
+                image::imageops::thumbnail(&img, img.width().min(1100), img.height().min(1600));
+            let mut buf = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 82)
+                .encode_image(&small)?;
+            work::put(
+                &self.c,
+                &thumb,
+                &base64::engine::general_purpose::STANDARD.encode(buf),
+            )?;
+        }
         let saved = work::get(&self.c, &key);
         let p: Page = if let Some(saved) = saved {
             serde_json::from_str(&saved)?
@@ -117,6 +148,11 @@ impl Reader<'_> {
             note.push_str(&format!(" {low} 处低置信度"))
         }
         self.add(label, "OCR", text, note.trim());
+        self.parts.last_mut().unwrap().index = Index {
+            image: key,
+            dimensions: dims,
+            ..Default::default()
+        };
         self.report("全量 OCR", n, total, label)
     }
     pub fn image(&mut self, data: &[u8], label: &str, n: usize, total: usize) -> Result<()> {
@@ -283,7 +319,7 @@ pub fn recognize(
         "单个文件超过 512 MB，请拆分后重试"
     );
     let data = std::fs::read(path)?;
-    let key = format!("v2:{}:{}", suffix, hash(&data));
+    let key = format!("v3:{}:{}", suffix, hash(&data));
     let name = path
         .file_name()
         .unwrap_or_default()

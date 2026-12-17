@@ -47,15 +47,22 @@ import { Updates } from "./Updates";
 import { Speed, Times, type Stats, type Perf } from "./Speed";
 import "./style.css";
 
-type Part = { label: string; kind: string; text: string; warning: string };
-type Doc = {
-  path: string;
-  name: string;
-  key?: string;
-  sections?: Part[];
-  error?: string;
-};
+import {
+  Editor,
+  Results,
+  References,
+  Inspect,
+  type Doc,
+  type Report,
+  type Plan,
+  type Jump,
+  type Evidence,
+} from "./Audit";
 type Turn = {
+  audit?: Report;
+  manual?: Plan;
+  instruction?: string;
+  evidence?: Evidence;
   q: string;
   a: string;
   error?: string;
@@ -90,6 +97,12 @@ const fresh = (): Progress => ({
 const hist = <T,>(action: string, id = "", body?: unknown) =>
   invoke<T>("history", { action, id, body });
 const actions = {
+  重复付款检查:
+    "按付款主体、供应商编号、币种和付款金额，检查连续 7 个自然日内至少 3 笔同额付款，排除取消记录，列出所有命中明细。",
+  三方金额核对:
+    "按合同编号、主体和币种核对合同金额、累计开票与付款。退款用有符号金额。列出差异、缺少匹配和待复核记录。",
+  逐页审阅:
+    "逐页审阅合同和补充协议，摘录限制、触发条件及例外，每项列明出处和对应原文。无法确认的单列待复核。",
   跨文件核对:
     "交叉核对所有附件中的编号、主体、日期和金额。用表格列出匹配依据、差异及各文件的原文位置，单列无法匹配的记录。",
   关键信息摘录:
@@ -122,11 +135,22 @@ function raw(d: Doc) {
 function note(d: Doc) {
   return d.sections?.filter((p) => p.warning).length || 0;
 }
-function outputs(content: string, name: string, show: (s: string) => void) {
+function outputs(
+  content: string,
+  name: string,
+  show: (s: string) => void,
+  full?: () => Promise<string>,
+  answer = false,
+) {
   async function save(ext: string) {
     try {
       const fname = name.replace(/[\\/:*?"<>|\n\r]/g, "_").slice(0, 56);
-      if (await invoke("export", { name: fname + "." + ext, content }))
+      if (
+        await invoke("export", {
+          name: fname + "." + ext,
+          content: full ? await full() : content,
+        })
+      )
         show("已保存 " + fname + "." + ext);
     } catch (e) {
       show(String(e));
@@ -136,19 +160,21 @@ function outputs(content: string, name: string, show: (s: string) => void) {
     <div className="output">
       <button
         disabled={!content}
-        onClick={() =>
-          navigator.clipboard
-            .writeText(content)
-            .then(() => show("已复制"))
-            .catch(() => show("复制失败"))
-        }
+        onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(full ? await full() : content);
+            show("已复制");
+          } catch {
+            show("复制失败");
+          }
+        }}
       >
         <Copy />
         复制
       </button>
       <button disabled={!content} onClick={() => save("xlsx")}>
         <FileSpreadsheet />
-        导出 Excel
+        {answer ? "导出回答 Excel" : "导出 Excel"}
       </button>
       <button disabled={!content} onClick={() => save("docx")}>
         <Download />
@@ -158,24 +184,43 @@ function outputs(content: string, name: string, show: (s: string) => void) {
   );
 }
 function Preview({
+  session,
+  target,
   doc,
+  reindex,
   close,
   show,
 }: {
+  reindex: () => void;
+  session: string;
+  target: { part: number; row: number; quote: string };
   doc: Doc;
   close: () => void;
   show: (s: string) => void;
 }) {
   const [query, filter] = useState(""),
-    [index, move] = useState(0),
-    [slice, seek] = useState(0);
+    [index, move] = useState(target.part),
+    [slice, seek] = useState(() =>
+      Math.max(
+        0,
+        Math.floor(
+          (doc.sections?.[target.part]?.text.indexOf(target.quote) || 0) /
+            24000,
+        ),
+      ),
+    );
   const pages = doc.sections || [];
   const list = pages.filter(
-    (p) => !query || p.label.includes(query) || p.text.includes(query),
+    (p) =>
+      !query ||
+      p.kind === "表格" ||
+      p.label.includes(query) ||
+      p.text.includes(query),
   );
   const p = list[index] || list[0],
     size = 24000,
-    count = Math.max(1, Math.ceil((p?.text.length || 0) / size));
+    inspect = p && (p.kind === "表格" || p.index?.image),
+    count = inspect ? 1 : Math.max(1, Math.ceil((p?.text.length || 0) / size));
   return (
     <div
       className="shade"
@@ -192,6 +237,9 @@ function Preview({
             <X />
           </button>
         </div>
+        {doc.key?.startsWith("v2:") && (
+          <button onClick={reindex}>校验原件并补建索引</button>
+        )}
         {doc.error && <p className="error">{doc.error}</p>}
         <div className="search">
           <Search />
@@ -226,14 +274,26 @@ function Preview({
         )}
         {p?.warning && <div className="warn">{p.warning}</div>}
         <div className="source" key={index + "-" + slice + "-" + query}>
-          <pre>
-            {p
-              ? p.text.slice(slice * size, (slice + 1) * size) ||
-                "此部分没有提取到文字"
-              : pages.length
-                ? "没有匹配内容"
-                : "等待解析完成"}
-          </pre>
+          {inspect ? (
+            <Inspect
+              key={pages.indexOf(p)}
+              session={session}
+              doc={doc}
+              part={pages.indexOf(p)}
+              query={query}
+              row={pages.indexOf(p) === target.part ? target.row : 1}
+              quote={target.quote}
+            />
+          ) : (
+            <pre>
+              {p
+                ? p.text.slice(slice * size, (slice + 1) * size) ||
+                  "此部分没有提取到文字"
+                : pages.length
+                  ? "没有匹配内容"
+                  : "等待解析完成"}
+            </pre>
+          )}
         </div>
         {count > 1 && (
           <div className="bar">
@@ -249,18 +309,40 @@ function Preview({
             </button>
           </div>
         )}
-        {outputs(raw(doc), doc.name + "_原文", show)}
+        {outputs(
+          raw(doc),
+          doc.name + "_原文",
+          show,
+          pages.some((p) => (p.index?.rows || 0) > 60)
+            ? async () =>
+                raw(
+                  await invoke<Doc>("read_source", {
+                    name: doc.name,
+                    key: doc.key,
+                    session,
+                    full: true,
+                  }),
+                )
+            : undefined,
+        )}
       </section>
     </div>
   );
 }
-const CompletedAnswer = memo(function CompletedAnswer({ text }: { text: string }) {
+const CompletedAnswer = memo(function CompletedAnswer({
+  text,
+}: {
+  text: string;
+}) {
   return (
     <div className="answer">
-      <Markdown remarkPlugins={[gfm]} components={{
-        img: () => null,
-        a: ({ children }) => <span>{children}</span>,
-      }}>
+      <Markdown
+        remarkPlugins={[gfm]}
+        components={{
+          img: () => null,
+          a: ({ children }) => <span>{children}</span>,
+        }}
+      >
         {text}
       </Markdown>
     </div>
@@ -269,7 +351,9 @@ const CompletedAnswer = memo(function CompletedAnswer({ text }: { text: string }
 
 function App() {
   const [draft, setDraft] = useState("");
-  const live = useRef<{ id: string; start: number; first?: number } | null>(null);
+  const live = useRef<{ id: string; start: number; first?: number } | null>(
+    null,
+  );
   const follow = useRef(true);
   const [chat, setChat] = useState<Chat>(empty),
     [history, setHistory] = useState<Summary[]>([]);
@@ -298,6 +382,33 @@ function App() {
   const all = { ...actions, ...presets, ...templates },
     docs = chat.docs,
     selected = docs.find((d) => d.path === focus);
+  const [seed, edit] = useState<Plan>(),
+    [target, point] = useState({ part: 0, row: 1, quote: "" });
+  const jump: Jump = (f, p, row = 1, quote = "") => {
+    if (!docs[f - 1]?.sections?.[p - 1]) return;
+    point({ part: p - 1, row, quote });
+    select(docs[f - 1].path);
+  };
+  const valid = (t: Turn) =>
+    t.files.every(
+      (n, i) => docs[i]?.name === n && docs[i]?.key === t.keys?.[i],
+    );
+  async function deliver(id: string, exceptions: boolean) {
+    if (!begin("导出")) return;
+    try {
+      await invoke("control", { action: 0 });
+      const v = await invoke<{ sheets: number; ms: number } | null>("deliver", {
+        session: chat.id,
+        id,
+        exceptions,
+      });
+      if (v) show("已回读校验 " + v.sheets + " 张工作表 · " + v.ms + " ms");
+    } catch (e) {
+      show(String(e));
+    } finally {
+      finish();
+    }
+  }
   const list = () =>
     hist<Summary[]>("list")
       .then(setHistory)
@@ -393,6 +504,12 @@ function App() {
       .then((paths) => latest.current(paths))
       .catch((e) => show(String(e)));
   useEffect(() => {
+    requestAnimationFrame(async () => {
+      await invoke("startup_times", { stage: "paint" }).catch(() => {});
+      requestAnimationFrame(
+        () => void invoke("startup_times", { stage: "ready" }).catch(() => {}),
+      );
+    });
     list();
     refresh();
     const id = setInterval(refresh, 20000);
@@ -403,13 +520,16 @@ function App() {
     const listener = listen<Progress>("work-progress", (e) =>
       progress(e.payload),
     );
-    const stream = listen<{ id: string; text: string }>("answer-preview", ({payload}) => {
-      const turn = live.current;
-      if (!turn || turn.id !== payload.id || stop.current) return;
-      if (!payload.text) turn.first = undefined;
-      else turn.first ??= (performance.now() - turn.start) / 1000;
-      setDraft(payload.text);
-    });
+    const stream = listen<{ id: string; text: string }>(
+      "answer-preview",
+      ({ payload }) => {
+        const turn = live.current;
+        if (!turn || turn.id !== payload.id || stop.current) return;
+        if (!payload.text) turn.first = undefined;
+        else turn.first ??= (performance.now() - turn.start) / 1000;
+        setDraft(payload.text);
+      },
+    );
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         open("");
@@ -446,9 +566,11 @@ function App() {
     try {
       await invoke("control", { action: 0 });
       const result = await invoke<Perf>("performance", { action: mode });
-      show(mode === "batch"
-        ? `长文测速完成，当前读入批量为 ${result.profile.ubatch}`
-        : "测速完成，已应用推荐线程数");
+      show(
+        mode === "batch"
+          ? `长文测速完成，当前读入批量为 ${result.profile.ubatch}`
+          : "测速完成，已应用推荐线程数",
+      );
       open("model");
       return result;
     } catch (e) {
@@ -468,7 +590,11 @@ function App() {
         if (d.key) {
           try {
             d.sections = (
-              await invoke<Doc>("read_source", { key: d.key, name: d.name })
+              await invoke<Doc>("read_source", {
+                session: id,
+                key: d.key,
+                name: d.name,
+              })
             ).sections;
           } catch {
             d.error = "缓存已清理，请重新解析";
@@ -497,7 +623,7 @@ function App() {
     open("");
   }
   const failed = docs.filter((d) => d.error || !d.sections);
-  async function send(q = task) {
+  async function send(q = task, manual?: Plan, retry?: string) {
     if (lock.current || !q.trim()) return;
     if (!docs.length) {
       pick();
@@ -507,19 +633,38 @@ function App() {
       show("部分文件未完成解析，请重试或移出后再提问");
       return;
     }
-    if (!model) {
+    if (!model && !manual) {
       open("model");
       return;
     }
     if (!begin("分析")) return;
     const started = performance.now();
     const request: { id: string; start: number; first?: number } = {
-      id: crypto.randomUUID(), start: started,
+      id: crypto.randomUUID(),
+      start: started,
     };
     live.current = request;
     follow.current = true;
+    const previous = chat.turns.at(-1);
+    const question =
+      previous?.error?.includes("请确认口径") &&
+      valid(previous) &&
+      previous.files.length === docs.length &&
+      !manual
+        ? previous
+        : undefined;
     const turn: Turn = {
+      instruction:
+        retry ??
+        (question
+          ? [
+              question.instruction || question.q,
+              question.error,
+              "用户补充 " + q.trim(),
+            ].join("\n")
+          : q.trim()),
       q: q.trim(),
+      manual,
       a: "",
       pending: true,
       files: docs.map((d) => d.name),
@@ -547,20 +692,35 @@ function App() {
         .join("\n");
       let result;
       try {
-        const { answer, stats } = await invoke<{
+        const { answer, stats, audit, evidence } = await invoke<{
+          audit?: Report;
+          evidence?: Evidence;
           answer: string;
           stats: Omit<Stats, "elapsed">;
         }>("analyze", {
+          manual,
+          parent: [...chat.turns]
+            .reverse()
+            .find((t) => valid(t) && t.keys.length === docs.length && t.audit)
+            ?.audit?.id,
           session: chat.id,
           requestId: request.id,
           sources: docs.map((d) => [d.name, d.key]),
-          task: turn.q,
+          task: turn.instruction,
           past,
         });
         if (stop.current) throw Error("已取消分析");
         result = changed({
           a: answer,
-          stats: { ...stats, first_s: request.first, elapsed: (performance.now() - started) / 1000 },
+          audit,
+          evidence,
+          stats: stats
+            ? {
+                ...stats,
+                first_s: request.first,
+                elapsed: (performance.now() - started) / 1000,
+              }
+            : undefined,
           pending: false,
         });
       } catch (e) {
@@ -587,6 +747,31 @@ function App() {
     save(next);
     open("");
     setTitle("");
+  }
+  async function reindex(d: Doc) {
+    if (!begin("补建索引")) return;
+    select("");
+    try {
+      await invoke("control", { action: 0 });
+      const v = await invoke<Doc>("recognize", {
+        path: d.path,
+        expected: d.key,
+      });
+      if (
+        !v.sections?.some((p) => p.text.trim()) ||
+        v.sections.some((p) => ["失败", "跳过"].includes(p.kind))
+      )
+        throw Error("部分资料无法读取，保留旧缓存");
+      await persist({
+        ...chat,
+        docs: docs.map((item) => (item === d ? { ...v, path: d.path } : item)),
+      });
+      show("原件校验通过，已补建索引");
+    } catch (e) {
+      show(String(e));
+    } finally {
+      finish();
+    }
   }
   async function remove(d: Doc) {
     if (lock.current) return;
@@ -703,10 +888,14 @@ function App() {
             添加文件
           </button>
         </header>
-        <section className="scroll" onScroll={(event) => {
-          const el = event.currentTarget;
-          follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-        }}>
+        <section
+          className="scroll"
+          onScroll={(event) => {
+            const el = event.currentTarget;
+            follow.current =
+              el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          }}
+        >
           <div className="thread">
             {!docs.length && !chat.turns.length && (
               <div className="intro">
@@ -760,7 +949,13 @@ function App() {
                         key={d.path}
                         className={"doc " + (d.error ? "bad" : "")}
                       >
-                        <button onClick={() => select(d.path)} title={d.path}>
+                        <button
+                          onClick={() => {
+                            point({ part: 0, row: 1, quote: "" });
+                            select(d.path);
+                          }}
+                          title={d.path}
+                        >
                           <div className="fileicon">{fileIcon(d.name)}</div>
                           <span className="cut">
                             {d.name}
@@ -810,23 +1005,71 @@ function App() {
                 {t.error ? (
                   <div className="error">
                     {t.error}
-                    <button disabled={!!busy} onClick={() => send(t.q)}>
+                    <button
+                      disabled={!!busy}
+                      onClick={() =>
+                        send(
+                          t.q,
+                          valid(t) ? t.manual : undefined,
+                          valid(t) ? t.instruction : undefined,
+                        )
+                      }
+                    >
                       <RotateCw />
                       重试
                     </button>
+                    {t.error.includes("请确认口径") && (
+                      <button onClick={() => input.current?.focus()}>
+                        在输入框补充说明
+                      </button>
+                    )}
                   </div>
                 ) : t.pending ? (
                   draft ? (
                     <div data-testid="draft" aria-busy="true">
-                      <div className="hint">{paused ? "已请求暂停" : "正在生成，内容尚未核对完成…"}</div>
+                      <div className="hint">
+                        {paused ? "已请求暂停" : "正在生成，内容尚未核对完成…"}
+                      </div>
                       <div className="answer whitespace-pre-wrap">{draft}</div>
                     </div>
-                  ) : <div className="hint">正在处理本轮要求…</div>
+                  ) : (
+                    <div className="hint">正在处理本轮要求…</div>
+                  )
                 ) : (
                   <>
                     <CompletedAnswer text={t.a} />
                     {t.stats && <Times stats={t.stats} />}
-                    {outputs(t.a, chat.title + "_" + (i + 1), show)}
+                    {valid(t) ? (
+                      <>
+                        {t.audit && (
+                          <Results
+                            report={t.audit}
+                            session={chat.id}
+                            jump={jump}
+                            busy={!!busy}
+                            edit={(v) => {
+                              edit(v);
+                              open("plan");
+                            }}
+                            save={deliver}
+                          />
+                        )}
+                        {t.evidence && (
+                          <References items={t.evidence} jump={jump} />
+                        )}
+                      </>
+                    ) : t.audit || t.evidence ? (
+                      <p className="warn">
+                        附件已移出或版本已变化，旧证据与明细不可用。
+                      </p>
+                    ) : null}
+                    {outputs(
+                      t.a,
+                      chat.title + "_" + (i + 1),
+                      show,
+                      undefined,
+                      true,
+                    )}
                   </>
                 )}
               </article>
@@ -930,7 +1173,21 @@ function App() {
                   存为模板
                 </button>
                 <span className="grow" />
-                <small>Shift + Enter 换行</small>
+                {docs.some((d) =>
+                  d.sections?.some((s) => s.kind === "表格"),
+                ) ? (
+                  <button
+                    disabled={!!busy || !!failed.length}
+                    onClick={() => {
+                      edit(undefined);
+                      open("plan");
+                    }}
+                  >
+                    字段设置
+                  </button>
+                ) : (
+                  <small>Shift + Enter 换行</small>
+                )}
                 <button
                   className="send"
                   disabled={!!busy || !task.trim() || !!failed.length}
@@ -948,7 +1205,17 @@ function App() {
         </div>
       </main>
       {selected && (
-        <Preview doc={selected} close={() => select("")} show={show} />
+        <Preview
+          reindex={() => reindex(selected)}
+          session={chat.id}
+          target={target}
+          doc={selected}
+          close={() => {
+            select("");
+            point({ part: 0, row: 1, quote: "" });
+          }}
+          show={show}
+        />
       )}
       {drag && (
         <div className="drag">
@@ -956,7 +1223,18 @@ function App() {
           松开以添加到当前会话
         </div>
       )}
-      {modal && busy !== "测速" && (
+      {modal === "plan" && (
+        <Editor
+          docs={docs}
+          seed={seed}
+          close={() => open("")}
+          apply={(p, title) => {
+            open("");
+            void send(title + " · 手动设置", p);
+          }}
+        />
+      )}
+      {modal && modal !== "plan" && busy !== "测速" && (
         <div
           className="shade"
           onMouseDown={(e) => {

@@ -7,6 +7,7 @@ w.HTMLElement.prototype.scrollIntoView = () => {};
 const wait = (ms=45)=>new Promise(resolve=>setTimeout(resolve,ms));
 const q = s=>w.document.querySelector(s);
 const click = async s=>{assert(q(s)&&!q(s).disabled,s);q(s).click();await wait()};
+let delivered, auditMode=false;
 let installed=false, deny=false, clipboard="",tuned=false,batched=false;
 Object.defineProperty(w.navigator,"clipboard",{value:{writeText:async t=>{clipboard=t}}});
 const opts={stream:true,ngram:false,performance:false};
@@ -14,7 +15,7 @@ let finishPreview,fast=4;
 const probes=[], installs=[],updates=[];
 const calls=[], chats=new Map(), listeners={}, callbacks=[], controls=[];
 let paths=["D:/合同.png","D:/流水.xlsx"], version=0, slow=true;
-const part = name => [{text:"原文 "+name, kind:"OCR",label:"第 1 页",warning:""}];
+const part = name => auditMode?[{text:"编号\t金额\n001\t20",kind:"表格",label:"Sheet1",warning:"",index:{rows:101,row:4,col:2}}]:[{text:"原文 "+name, kind:"OCR",label:"第 1 页",warning:""}];
 w.__TAURI_INTERNALS__={
   metadata:{currentWebview:{label:"main"},currentWindow:{label:"main"}},
   transformCallback(cb){return callbacks.push(cb)-1},
@@ -26,6 +27,10 @@ w.__TAURI_INTERNALS__={
         const ready=p.action==="check";
         return {version:"0.3.0",ready,source:p.action==="startup"?"":"D:/shared",message:ready?"更新已就绪":"已是最新版本"}
       }
+      case "startup_times":return {version:"0.4.0",stages:[["进程入口",0],["可交互",300]]};
+      case "results":return p.source?{rows:[["表1 · 第 5 行","001",1,1,2,0]],count:1}:{rows:[[1,["001","20"]]],count:41};
+      case "inspect_source":return {rows:[[5,[["B","001","S"]]]],count:101};
+      case "deliver":delivered=p;return {sheets:1,ms:90};
       case "model_status":return installed;
       case "release":return;
       case "performance":
@@ -55,6 +60,7 @@ w.__TAURI_INTERNALS__={
       case "read_source":return {sections:part(p.name)};
       case "analyze":
         calls.push(p);
+        if(auditMode)return {answer:"命中 41 条",audit:{id:"job1",headers:["编号","金额"],scope:[["1.1",101,100]],total:41,exceptions:1,plan:p.manual,reasons:{},matched:{},totals:{},omitted:[]}};
         if(calls.length===1 || p.task==="取消预览"){
           listeners["answer-preview"]({payload:{id:p.requestId,text:"临时回答"}});
           listeners["answer-preview"]({payload:{id:"previous",text:"其他会话"}});
@@ -198,6 +204,18 @@ async function test(){
   assert(q(".send").disabled);
   assert(q(".doc.bad"));
   console.log("PASS: OCR progress, pause/resume, preview, Markdown, restore, add/remove/replace, failed attachment guard");
+  await click(".new");auditMode=true;paths=["D:/表格.xlsx"];await click('button[title="添加文件"]');
+  const fields=Array.from(w.document.querySelectorAll("button")).find(b=>b.textContent==="字段设置");
+  assert(fields);fields.click();await wait();
+  const select=q(".editor select");select.value="rows";select.dispatchEvent(new w.Event("change",{bubbles:true}));await wait();
+  await click(".editor .green");await wait(250);
+  assert.equal(calls.at(-1).manual.op,"rows");assert(q(".ledger table").textContent.includes("001"));
+  await click('.ledger button[title="回查原始记录"]');await click('.reference div:nth-child(2) button');await wait(150);
+  assert(q(".preview").textContent.includes("B5"));await click(".preview button");
+  await click(".ledger .green");assert.equal(delivered.id,"job1");
+  await send("只看本季度");assert.equal(calls.at(-1).parent,"job1");
+  await click(remove);assert(!q(".ledger"));
+  console.log("PASS: field mapping, result paging, source coordinates, export, follow-up and attachment revocation");
 }
 test().catch(e=>{console.error(e);process.exitCode=1}).finally(()=>w.close());
 

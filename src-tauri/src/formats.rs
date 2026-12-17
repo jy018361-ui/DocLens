@@ -25,6 +25,7 @@ fn flat(v: &str) -> String {
 }
 pub fn text(r: &mut Reader, data: &[u8], kind: &str) -> Result<()> {
     let raw = decode(data)?;
+    let mut meta = crate::document::Index::default();
     let text = match kind {
         "csv" | "tsv" => {
             let mut csv = csv::ReaderBuilder::new()
@@ -37,8 +38,25 @@ pub fn text(r: &mut Reader, data: &[u8], kind: &str) -> Result<()> {
                 if i % 2000 == 0 {
                     r.report("读取表格", i, 0, "行")?
                 }
-                rows.push(row?.iter().map(flat).collect::<Vec<_>>().join("\t"))
+                let rec = row?;
+                meta.positions
+                    .push(rec.position().map_or(i as u64 + 1, |p| p.line()));
+                rows.push(
+                    rec.iter()
+                        .enumerate()
+                        .map(|(j, v)| {
+                            if v.contains(['\n', '\t', '\r']) {
+                                meta.originals.insert(format!("{i}:{j}"), v.into());
+                            }
+                            flat(v)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\t"),
+                )
             }
+            meta.row = 1;
+            meta.col = 1;
+            meta.rows = rows.len();
             rows.join("\n")
         }
         "json" => serde_json::to_string_pretty(&serde_json::from_str::<serde_json::Value>(&raw)?)?,
@@ -54,6 +72,7 @@ pub fn text(r: &mut Reader, data: &[u8], kind: &str) -> Result<()> {
         text,
         "",
     );
+    r.parts.last_mut().unwrap().index = meta;
     Ok(())
 }
 fn office_xml(bytes: &[u8]) -> Result<String> {
@@ -115,11 +134,38 @@ fn sheets(r: &mut Reader, data: &[u8]) -> Result<()> {
             area.get_size().0.saturating_mul(area.get_size().1) <= 10_000_000,
             "工作表 {name} 的占用范围过大"
         );
+        let (y, x) = area.start().unwrap_or_default();
+        let mut meta = crate::document::Index {
+            row: y as usize + 1,
+            col: x as usize + 1,
+            rows: area.height(),
+            ..Default::default()
+        };
         let mut rows = Vec::new();
         for (j, row) in area.rows().enumerate() {
             if j % 2000 == 0 {
                 work::check()?
             }
+            meta.types.push(
+                row.iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        if matches!(v, Data::DateTime(_))
+                            || matches!(v,Data::String(s) if s.contains(['\t','\n','\r']))
+                        {
+                            meta.originals.insert(format!("{j}:{i}"), v.to_string());
+                        }
+                        match v {
+                            Data::Int(_) | Data::Float(_) => 'N',
+                            Data::DateTime(_) | Data::DateTimeIso(_) => 'D',
+                            Data::Empty => '_',
+                            Data::Error(_) => '!',
+                            Data::Bool(_) => 'B',
+                            _ => 'S',
+                        }
+                    })
+                    .collect(),
+            );
             rows.push(
                 row.iter()
                     .map(|v| match v {
@@ -135,6 +181,7 @@ fn sheets(r: &mut Reader, data: &[u8]) -> Result<()> {
         }
         let note = if rows.is_empty() { "空工作表" } else { "" };
         r.add(name, "表格", rows.join("\n"), note);
+        r.parts.last_mut().unwrap().index = meta;
         r.report("读取工作表", i + 1, names.len(), name)?;
     }
     Ok(())

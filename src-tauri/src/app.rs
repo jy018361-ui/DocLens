@@ -17,7 +17,7 @@ pub fn root() -> PathBuf {
         .unwrap()
         .to_owned()
 }
-fn assets() -> PathBuf {
+pub fn assets() -> PathBuf {
     if cfg!(debug_assertions) && !root().join("assets").exists() {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../assets")
     } else {
@@ -45,20 +45,47 @@ fn model_status() -> bool {
         && root().join("llama/llama-server.exe").is_file()
 }
 #[tauri::command]
-async fn recognize(app: tauri::AppHandle, path: PathBuf) -> Result<Source, String> {
+async fn recognize(
+    app: tauri::AppHandle,
+    path: PathBuf,
+    expected: Option<String>,
+) -> Result<Source, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let c = crate::work::data().map_err(|e| e.to_string())?;
-        document::recognize(&path, &assets(), c, Some(&app)).map_err(|e| format!("{e:#}"))
+        let source =
+            document::recognize(&path, &assets(), c, Some(&app)).map_err(|e| format!("{e:#}"))?;
+        if let Some(old) = expected {
+            if old.strip_prefix("v2:") != source.key.strip_prefix("v3:") {
+                return Err("原件内容已变化，保留旧缓存。请作为新附件添加。".into());
+            }
+        }
+        Ok(crate::evidence::overview(source))
     })
     .await
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
-async fn read_source(name: String, key: String) -> Result<Source, String> {
-    lookup(name, key).map_err(|e| e.to_string())
+async fn read_source(
+    session: String,
+    name: String,
+    key: String,
+    full: Option<bool>,
+) -> Result<Source, String> {
+    crate::evidence::scoped(&session, name, key)
+        .map(|s| {
+            if full == Some(true) {
+                s
+            } else {
+                crate::evidence::overview(s)
+            }
+        })
+        .map_err(|e| e.to_string())
 }
-fn lookup(name: String, key: String) -> Result<Source> {
-    anyhow::ensure!(key.starts_with("v2:"), "缓存标识无效");
+pub fn lookup(name: String, key: String) -> Result<Source> {
+    anyhow::ensure!(
+        key.starts_with("v2:") || key.starts_with("v3:"),
+        "缓存标识无效"
+    );
     let raw = crate::work::get(&crate::work::data()?, &key).context("缓存已清理，请重新解析")?;
     Ok(Source {
         name,
@@ -157,6 +184,8 @@ async fn analyze(
     past: String,
     session: String,
     request_id: String,
+    manual: Option<crate::audit::Plan>,
+    parent: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let mut guard = state.lock().await;
     let available = crate::cpu::performance_mask();
@@ -164,7 +193,17 @@ async fn analyze(
     let mask = options.mask(available);
     let profile = tuning::load(mask);
     let result = async {
+        crate::work::progress(Some(&app), "读取资料", 0, sources.len(), "核验附件版本");
+        anyhow::ensure!(
+            sources == crate::evidence::files(&session)?,
+            "附件版本已变化"
+        );
+        anyhow::ensure!(
+            !task.trim().is_empty() && task.len() <= 2400,
+            "请填写要求，最多约 800 个汉字"
+        );
         let docs = sources
+            .clone()
             .into_iter()
             .map(|(name, key)| lookup(name, key))
             .collect::<Result<Vec<_>>>()?;
@@ -180,6 +219,43 @@ async fn analyze(
             "存在未读取的文件，请检查原文"
         );
         crate::work::gate().await?;
+        let use_plan = manual.is_some()
+            || docs
+                .iter()
+                .any(|d| d.sections.iter().any(|s| s.kind == "表格"))
+                && (crate::audit::wants(&task)
+                    || parent.is_some()
+                    || task.contains("列出")
+                    || task.contains("计算")
+                    || task.contains("明细")
+                    || docs.iter().any(|d| {
+                        d.sections
+                            .iter()
+                            .any(|s| s.kind == "表格" && s.text.len() > 24000)
+                    }));
+        let job = if use_plan {
+            Some(crate::audit::Job::open(
+                &session,
+                &sources,
+                &task,
+                &past,
+                &manual,
+                parent.as_deref(),
+            )?)
+        } else {
+            None
+        };
+        if let Some(job) = &job {
+            if let Some(a) = &job.ready {
+                return Ok(serde_json::json!({"answer":a["answer"],"audit":a,"reused":true}));
+            }
+            if let Some(p) = manual.or_else(|| job.saved.clone()) {
+                if crate::engine::free_mb() < 4096 {
+                    guard.take();
+                }
+                return job.finish(&app, &docs, p);
+            }
+        }
         let warm = profile.warm
             && guard
                 .as_mut()
@@ -207,6 +283,20 @@ async fn analyze(
         } else {
             start.elapsed().as_secs_f64()
         };
+        if let Some(job) = job {
+            let plan = tokio::time::timeout(
+                std::time::Duration::from_secs(1800),
+                job.automatic(guard.as_ref().unwrap(), &app, &docs, &task, &past),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("规划超时，已保存完成的提取步骤"))??;
+            if let Some(p) = plan {
+                if crate::engine::free_mb() < 4096 {
+                    guard.take();
+                }
+                return job.finish(&app, &docs, p);
+            }
+        }
         let server = guard.as_mut().unwrap();
         let before = server.counters().await;
         let preview = |text: &str| {
@@ -218,6 +308,7 @@ async fn analyze(
         };
         let crate::agent::Analysis {
             answer,
+            evidence,
             segments,
             summaries,
             reused,
@@ -238,7 +329,7 @@ async fn analyze(
             None
         };
         Ok::<_, anyhow::Error>(serde_json::json!({
-            "answer": answer,
+            "answer": answer,"evidence":evidence,
             "stats": {
                 "stream": options.stream,
                 "ngram": server.ngram,
@@ -253,7 +344,7 @@ async fn analyze(
     };
     let answer =
         tokio::select! {r=result=>r,_=crate::work::interrupt()=>Err(anyhow::anyhow!("已取消分析"))};
-    if answer.is_ok() && profile.warm {
+    if answer.is_ok() && profile.warm && guard.is_some() {
         let now = std::time::Instant::now();
         guard.as_mut().unwrap().last_used = now;
         schedule_release(app.clone(), now);
@@ -369,6 +460,10 @@ pub fn run() {
             pick,
             recognize,
             read_source,
+            crate::evidence::inspect_source,
+            crate::evidence::startup_times,
+            crate::audit::results,
+            crate::audit::deliver,
             crate::work::control,
             crate::work::history,
             crate::update::software_update,
@@ -384,6 +479,7 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("无法启动 DocLens");
+    crate::evidence::mark("窗口创建");
     app.run(|handle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
             let service = handle.state::<Service>();

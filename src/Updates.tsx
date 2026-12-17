@@ -17,6 +17,7 @@ export function Updates({ busy }: { busy: boolean }) {
   const [visible, open] = useState(false),
     [working, run] = useState(false),
     [error, warn] = useState("");
+  const [diagnostics, report] = useState("");
   async function update(action: string) {
     if (working) return;
     run(true);
@@ -73,6 +74,31 @@ export function Updates({ busy }: { busy: boolean }) {
               <X />
             </button>
             <h2>软件更新</h2>
+            <button
+              onClick={async () => {
+                try {
+                  const v = await invoke<{
+                    version: string;
+                    stages: [string, number][];
+                    before?: number;
+                  }>("startup_times", { stage: "read" });
+                  const s = [
+                    "DocLens " + v.version,
+                    v.before != null
+                      ? "外部启动至入口 " + v.before + " ms"
+                      : "以下从进程入口计时",
+                    ...v.stages.map(([k, n]) => k + " " + n + " ms"),
+                  ].join("\n");
+                  report(s);
+                  await navigator.clipboard.writeText(s);
+                } catch {
+                  warn("无法复制，请手动选择时间线");
+                }
+              }}
+            >
+              复制启动诊断
+            </button>
+            {diagnostics && <pre className="text-xs">{diagnostics}</pre>}
             <p>当前版本　DocLens {info.version || "…"}</p>
             <div className="rounded-lg bg-teal-50 p-3 break-all">
               <b>

@@ -1,0 +1,129 @@
+.editor.dialog {
+  width: min(780px, 90vw);
+}
+.editor section,
+.ledger {
+  padding: 12px;
+  margin: 10px 0;
+  border: 1px solid #dce7e4;
+  border-radius: 12px;
+  background: #fbfdfc;
+  font-size: 13px;
+}
+.editor :is(input, select) {
+  padding: 6px;
+  margin: 5px 0;
+  min-width: 0;
+  display: inline-block;
+}
+.editor input[type="number"] {
+  width: 70px;
+}
+.editor input[type="checkbox"] {
+  width: auto;
+  accent-color: #137a66;
+}
+.editor .row {
+  white-space: nowrap;
+  gap: 8px;
+}
+.editor .fieldGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.ledger {
+  min-width: 0;
+  max-width: 100%;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.ledger summary {
+  cursor: pointer;
+  color: var(--green);
+  padding: 6px;
+}
+.ledger button {
+  padding: 5px 8px;
+}
+.ledger [aria-pressed="true"] {
+  background: #daeee8;
+  color: var(--green);
+}
+.ledger input {
+  background: white;
+  border: 1px solid #d7e2df;
+  border-radius: 7px;
+  padding: 6px 10px;
+  min-width: 180px;
+  flex: 1;
+}
+.ledger .row {
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+.ledger .reference {
+  max-height: 240px;
+  overflow: auto;
+  background: #eef6f3;
+  border-radius: 6px;
+}
+.ledger .reference button {
+  white-space: normal;
+  text-align: left;
+}
+.ledger .reference pre {
+  white-space: pre-wrap;
+  padding: 0 8px 6px;
+}
+.scrollGrid {
+  max-height: 350px;
+  overflow: auto;
+  background: white;
+}
+.preview .scrollGrid {
+  max-height: 55vh;
+}
+.scrollGrid table {
+  width: 100%;
+  text-align: left;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.scrollGrid td,
+.scrollGrid th {
+  padding: 6px 10px;
+  border-bottom: 1px solid #e1ebe8;
+}
+.scrollGrid th {
+  background: #e8f2ef;
+  color: #325f58;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+.scrollGrid tr:hover,
+.scrollGrid .targetRow {
+  background: #fff1c9;
+}
+.ocrFrame {
+  position: relative;
+}
+.ocrFrame img {
+  width: 100%;
+}
+.ocrFrame button {
+  position: absolute;
+  padding: 0;
+  border-radius: 0;
+  border: 1px solid #02877930;
+}
+.ocrFrame button.low {
+  border-color: #e08e1c;
+}
+.ocrFrame button.hit,
+.ocrFrame button:hover:not(:disabled) {
+  background: #f8cc5266;
+  border-color: #ce7c0a;
+}

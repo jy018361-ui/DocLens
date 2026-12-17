@@ -25,7 +25,7 @@ pub struct Args {
     b: String,
 }
 const SCALE: i128 = 1_000_000;
-fn decimal(s: &str) -> Result<i128> {
+pub(crate) fn decimal(s: &str) -> Result<i128> {
     let clean = s
         .trim()
         .trim_start_matches(['¥', '￥', '$'])
@@ -70,7 +70,7 @@ fn validate_financial_values() {
         assert!(decimal(invalid).is_err());
     }
 }
-fn fmt(x: i128) -> String {
+pub(crate) fn fmt(x: i128) -> String {
     let n = x.unsigned_abs();
     format!(
         "{}{}.{:06}",
@@ -334,6 +334,7 @@ mod tests {
                 kind: "表格".into(),
                 text: t.into(),
                 warning: String::new(),
+                ..Default::default()
             }],
         })
         .collect();

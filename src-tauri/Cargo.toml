@@ -1,6 +1,6 @@
 [package]
 name="doclens"
-version="0.3.3"
+version="0.4.0"
 edition="2024"
 [build-dependencies]
 tauri-build="2"
@@ -14,7 +14,9 @@ ring="0.17"
 semver="1"
 sha2="0.10"
 rusqlite={version="0.37",features=["bundled"]}
-rust_xlsxwriter="=0.96.0"
+rust_xlsxwriter={version="=0.96.0",features=["constant_memory"]}
+tempfile="3"
+base64="0.22"
 image={version="0.25", default-features=false, features=["png","jpeg","bmp","tiff","webp"]}
 ort={version="=2.0.0-rc.12",default-features=false,features=["std","load-dynamic","api-20"]}
 uuid={version="1",features=["v4"]}
@@ -22,7 +24,7 @@ reqwest={version="0.13",default-features=false,features=["json","native-tls","sy
 futures-util={version="0.3",default-features=false,features=["std"]}
 rig-core={version="=0.36.0",default-features=false, features=["reqwest"]}
 tokio={version="1",features=["time","macros","rt-multi-thread"]}
-windows={version="0.61",features=["Data_Pdf","Storage_Streams","Win32_System_WinRT","Win32_System_SystemInformation","Win32_System_Threading"]}
+windows={version="0.61",features=["Data_Pdf","Storage_Streams","Win32_System_WinRT","Win32_System_SystemInformation","Win32_System_Threading","Win32_System_ProcessStatus"]}
 calamine={version="=0.36.0",features=["dates"]}
 quick-xml="=0.41.0"
 zip={version="=8.6.0",default-features=false,features=["deflate"]}
