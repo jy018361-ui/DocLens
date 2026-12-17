@@ -26,6 +26,16 @@ if($Setup){
  }
  Write-Output "安装包与便携版全部 $($payload.Count) 个程序文件一致，WebView2 校验通过"
 }
+# Cargo's build layout differs by Rust version. Resolve the actual test binary from Cargo metadata.
+$artifacts = cargo test --locked --offline --release --manifest-path src-tauri/Cargo.toml --no-run --message-format=json
+if($LASTEXITCODE){throw '测试程序编译失败'}
+$tests=@(foreach($line in $artifacts){
+ if($line -notmatch '"executable":\s*"'){continue}
+ $entry=$line|ConvertFrom-Json -AsHashtable
+ if($entry.reason -eq 'compiler-artifact' -and $entry.target.name -eq 'doclens' -and $entry.profile.test -and $entry.executable){$entry.executable}
+})
+if($tests.Count -ne 1 -or !(Test-Path -LiteralPath $tests[0] -PathType Leaf)){throw '无法确定 Cargo 测试程序'}
+$test=Get-Item -LiteralPath $tests[0]
 $env:PATH="$env:SystemRoot\System32;$env:SystemRoot"
 & "$root/llama/llama-server.exe" --version
 if($LASTEXITCODE){throw '本地推理引擎加载失败'}
@@ -39,7 +49,6 @@ if(Test-Path assets/fixtures/bundle.zip){
  $testFlags+='--include-ignored'
 }
 $testdir=New-Item -ItemType Directory -Path "$root/tests"
-$test=Get-ChildItem 'src-tauri/target/release/deps/doclens-*.exe' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 Copy-Item -LiteralPath $test.FullName -Destination "$root/tests/check.exe"
 Copy-Item "$root/*.dll" "$root/tests"
 Push-Location $testdir

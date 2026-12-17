@@ -33,7 +33,8 @@ jobs:
           node --version
           rustc --version
       - name: Restore build dependencies
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: rust-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             ~/.cargo/registry
@@ -56,6 +57,14 @@ jobs:
           cargo build --locked --release --manifest-path src-tauri/Cargo.toml
           if($LASTEXITCODE){throw 'cargo build'}
           cargo test --locked --release --manifest-path src-tauri/Cargo.toml --no-run
+      - name: Cache compiled dependencies
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry
+            src-tauri/target/release
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
       - name: Package and verify Windows x64
         run: |
           ./packaging/package.ps1 -Setup -BuildOnly
