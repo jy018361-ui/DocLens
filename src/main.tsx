@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { memo, useState, useRef, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -254,7 +254,23 @@ function Preview({
     </div>
   );
 }
+const CompletedAnswer = memo(function CompletedAnswer({ text }: { text: string }) {
+  return (
+    <div className="answer">
+      <Markdown remarkPlugins={[gfm]} components={{
+        img: () => null,
+        a: ({ children }) => <span>{children}</span>,
+      }}>
+        {text}
+      </Markdown>
+    </div>
+  );
+});
+
 function App() {
+  const [draft, setDraft] = useState("");
+  const live = useRef<{ id: string; start: number; first?: number } | null>(null);
+  const follow = useRef(true);
   const [chat, setChat] = useState<Chat>(empty),
     [history, setHistory] = useState<Summary[]>([]);
   const [task, setTask] = useState(""),
@@ -387,6 +403,13 @@ function App() {
     const listener = listen<Progress>("work-progress", (e) =>
       progress(e.payload),
     );
+    const stream = listen<{ id: string; text: string }>("answer-preview", ({payload}) => {
+      const turn = live.current;
+      if (!turn || turn.id !== payload.id || stop.current) return;
+      if (!payload.text) turn.first = undefined;
+      else turn.first ??= (performance.now() - turn.start) / 1000;
+      setDraft(payload.text);
+    });
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         open("");
@@ -398,6 +421,7 @@ function App() {
       clearInterval(id);
       dragger.then((f) => f());
       listener.then((f) => f());
+      stream.then((f) => f());
       window.removeEventListener("keydown", key);
     };
   }, []);
@@ -414,8 +438,8 @@ function App() {
     }
   }, [busy, paused]);
   useEffect(() => {
-    end.current?.scrollIntoView({ block: "end" });
-  }, [chat.turns, chat.id]);
+    if (!draft || follow.current) end.current?.scrollIntoView({ block: "end" });
+  }, [chat.turns, chat.id, draft]);
   async function tune(mode: "tune" | "batch") {
     if (!begin("测速")) throw Error("请先完成当前任务");
     open("");
@@ -489,6 +513,11 @@ function App() {
     }
     if (!begin("分析")) return;
     const started = performance.now();
+    const request: { id: string; start: number; first?: number } = {
+      id: crypto.randomUUID(), start: started,
+    };
+    live.current = request;
+    follow.current = true;
     const turn: Turn = {
       q: q.trim(),
       a: "",
@@ -523,22 +552,28 @@ function App() {
           stats: Omit<Stats, "elapsed">;
         }>("analyze", {
           session: chat.id,
+          requestId: request.id,
           sources: docs.map((d) => [d.name, d.key]),
           task: turn.q,
           past,
         });
+        if (stop.current) throw Error("已取消分析");
         result = changed({
           a: answer,
-          stats: { ...stats, elapsed: (performance.now() - started) / 1000 },
+          stats: { ...stats, first_s: request.first, elapsed: (performance.now() - started) / 1000 },
           pending: false,
         });
       } catch (e) {
         result = changed({ pending: false, error: String(e) });
       }
+      live.current = null;
+      setDraft("");
       await persist(result);
     } catch (e) {
       show("保存失败：" + String(e));
     } finally {
+      live.current = null;
+      setDraft("");
       finish();
     }
   }
@@ -668,7 +703,10 @@ function App() {
             添加文件
           </button>
         </header>
-        <section className="scroll">
+        <section className="scroll" onScroll={(event) => {
+          const el = event.currentTarget;
+          follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        }}>
           <div className="thread">
             {!docs.length && !chat.turns.length && (
               <div className="intro">
@@ -778,20 +816,15 @@ function App() {
                     </button>
                   </div>
                 ) : t.pending ? (
-                  <div className="hint">正在处理本轮要求…</div>
+                  draft ? (
+                    <div data-testid="draft" aria-busy="true">
+                      <div className="hint">{paused ? "已请求暂停" : "正在生成，内容尚未核对完成…"}</div>
+                      <div className="answer whitespace-pre-wrap">{draft}</div>
+                    </div>
+                  ) : <div className="hint">正在处理本轮要求…</div>
                 ) : (
                   <>
-                    <div className="answer">
-                      <Markdown
-                        remarkPlugins={[gfm]}
-                        components={{
-                          img: () => null,
-                          a: ({ children }) => <span>{children}</span>,
-                        }}
-                      >
-                        {t.a}
-                      </Markdown>
-                    </div>
+                    <CompletedAnswer text={t.a} />
                     {t.stats && <Times stats={t.stats} />}
                     {outputs(t.a, chat.title + "_" + (i + 1), show)}
                   </>
@@ -846,6 +879,7 @@ function App() {
                   <button
                     onClick={() => {
                       stop.current = true;
+                      setDraft("");
                       invoke("control", { action: 2 });
                       pause(false);
                       show("正在停止…");

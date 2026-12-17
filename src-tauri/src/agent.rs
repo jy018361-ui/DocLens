@@ -1,8 +1,11 @@
 use anyhow::{Context, Result, bail, ensure};
+use futures_util::StreamExt;
 use rig::{
+    agent::MultiTurnStreamItem,
     completion::{Prompt, ToolDefinition},
     prelude::*,
     providers::openai,
+    streaming::{StreamedAssistantContent, StreamingPrompt},
     tool::Tool,
 };
 use serde::Deserialize;
@@ -22,6 +25,23 @@ use crate::{
     work,
 };
 use std::sync::Arc;
+type Preview<'a> = &'a (dyn Fn(&str) + Sync + Send);
+fn decoding_args(ngram: bool) -> &'static [&'static str] {
+    if ngram {
+        &[
+            "--spec-type",
+            "ngram-simple",
+            "--spec-ngram-simple-size-n",
+            "12",
+            "--spec-ngram-simple-size-m",
+            "16",
+            "--spec-draft-n-max",
+            "16",
+        ]
+    } else {
+        &["--spec-type", "none"]
+    }
+}
 pub const MODEL: &str = "Qwen3.6-35B-A3B-Q4_K_M.gguf";
 #[derive(Default, serde::Serialize, Debug)]
 pub struct Analysis {
@@ -34,6 +54,8 @@ pub struct Analysis {
 type TokenCache = HashMap<String, usize>;
 pub struct Server {
     counts: TokenCache,
+    pub ngram: bool,
+    pub mask: Option<usize>,
     child: Child,
     pub session: String,
     pub last_used: std::time::Instant,
@@ -82,6 +104,8 @@ impl Server {
         base: &Path,
         profile: &crate::tuning::Profile,
         session: String,
+        ngram: bool,
+        mask: Option<usize>,
     ) -> Result<Self> {
         let model = base.join("models").join(MODEL);
         ensure!(
@@ -98,7 +122,7 @@ impl Server {
             .to_string();
         let key = uuid::Uuid::new_v4().to_string();
         let url = format!("http://127.0.0.1:{port}");
-        let child = Command::new(base.join("llama/llama-server.exe"))
+        let mut child = Command::new(base.join("llama/llama-server.exe"))
             .arg("-m")
             .arg(model)
             .args([
@@ -130,13 +154,17 @@ impl Server {
                 "--reasoning",
                 "off",
             ])
+            .args(decoding_args(ngram))
             .creation_flags(0x08000000)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .context("无法启动本地 llama-server")?;
+        crate::cpu::bind(&mut child, mask)?;
         let mut s = Self {
+            ngram,
+            mask,
             counts: TokenCache::new(),
             child,
             url,
@@ -171,6 +199,7 @@ impl Server {
         docs: Vec<Source>,
         task: &str,
         past: &str,
+        preview: Option<Preview<'_>>,
     ) -> Result<Analysis> {
         analyze(
             &self.url,
@@ -180,6 +209,7 @@ impl Server {
             past,
             Some(app),
             &mut self.counts,
+            preview,
         )
         .await
     }
@@ -404,6 +434,7 @@ async fn analyze(
     past: &str,
     app: Option<&tauri::AppHandle>,
     cache: &mut TokenCache,
+    preview: Option<Preview<'_>>,
 ) -> Result<Analysis> {
     let (mut parts, catalog) = context(&docs);
     ensure!(
@@ -505,7 +536,62 @@ async fn analyze(
                 result.reused += 1;
                 v
             } else {
-                let v = agent.prompt(prompt).max_turns(6).await?.to_string();
+                let v = if let Some(publish) = preview.filter(|_| total == 1) {
+                    let mut response = agent.stream_prompt(prompt).multi_turn(6).await;
+                    let mut draft = String::new();
+                    let mut last_sent = None::<std::time::Instant>;
+                    let mut finished = None;
+                    let mut verified = false;
+                    while let Some(item) = response.next().await {
+                        work::gate().await?;
+                        match item? {
+                            MultiTurnStreamItem::StreamAssistantItem(content) => match content {
+                                StreamedAssistantContent::Text(t) => {
+                                    draft.push_str(&t.text);
+                                    if !draft.is_empty()
+                                        && last_sent.is_none_or(|t| {
+                                            t.elapsed() >= Duration::from_millis(80)
+                                        })
+                                    {
+                                        publish(&draft);
+                                        last_sent = Some(std::time::Instant::now());
+                                    }
+                                }
+                                StreamedAssistantContent::ToolCall { .. } => {
+                                    draft.clear();
+                                    publish("");
+                                    last_sent = None;
+                                    verified = false;
+                                }
+                                StreamedAssistantContent::Final(r) => {
+                                    // Rig requests include_usage. A disconnected SSE stream can end
+                                    // without an error, so require usage for the last assistant turn.
+                                    let generated =
+                                        r.usage.total_tokens.saturating_sub(r.usage.prompt_tokens);
+                                    ensure!(
+                                        generated < 2048,
+                                        "本轮达到输出上限，请缩小摘录范围后重试"
+                                    );
+                                    verified = generated > 0;
+                                }
+                                _ => {}
+                            },
+                            MultiTurnStreamItem::FinalResponse(r) => {
+                                finished = Some(r.response().to_owned())
+                            }
+                            _ => {}
+                        }
+                    }
+                    let v = finished.context("流式回答中断，请重试")?;
+                    ensure!(
+                        verified && v == draft,
+                        "未收到完整的流式回答，请重试或关闭流式输出"
+                    );
+                    publish(&v);
+                    v
+                } else {
+                    agent.prompt(prompt).max_turns(6).await?.to_string()
+                };
                 if total > 1 && app.is_some() && !v.trim().is_empty() {
                     work::put(&work::data()?, &ck, &v)?
                 }
@@ -636,6 +722,100 @@ mod tests {
 mod protocol {
     use super::*;
     use std::io::{Read, Write};
+    fn sse(stream: &mut std::net::TcpStream, frames: Vec<serde_json::Value>, complete: bool) {
+        let mut body = String::new();
+        for v in frames {
+            body.push_str(&format!("data: {v}\n\n"));
+        }
+        if complete {
+            body.push_str("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":22,\"completion_tokens\":6,\"total_tokens\":28}}\n\ndata: [DONE]\n\n");
+        }
+        write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+    }
+    fn event(delta: serde_json::Value, end: Option<&str>) -> serde_json::Value {
+        json!({"id":"test","object":"chat.completion.chunk","model":"doclens","created":1,"choices":[{"index":0,"delta":delta,"finish_reason":end}]})
+    }
+    #[tokio::test]
+    async fn streamed_tool_loop_and_disconnect() -> Result<()> {
+        let socket = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", socket.local_addr()?);
+        let mock = std::thread::spawn(move || {
+            for i in 0..3 {
+                let (mut s, _) = socket.accept().unwrap();
+                let mut data = vec![];
+                let req = loop {
+                    let mut buf = [0; 8096];
+                    let n = s.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    data.extend_from_slice(&buf[..n]);
+                    if let Some((_, body)) = String::from_utf8_lossy(&data).split_once("\r\n\r\n") {
+                        if let Ok(req) = serde_json::from_str::<serde_json::Value>(body) {
+                            break req;
+                        }
+                    }
+                };
+                assert_eq!(req["stream"], true);
+                assert_eq!(req["stream_options"]["include_usage"], true);
+                if i == 0 {
+                    sse(
+                        &mut s,
+                        vec![
+                            event(json!({"reasoning_content":"隐藏推理"}), None),
+                            event(
+                                json!({"tool_calls":[{"index":0,"id":"lookup1","type":"function","function":{"name":"search_document","arguments":"{\"keyword\":\"合同\"}"}}]}),
+                                None,
+                            ),
+                            event(json!({}), Some("tool_calls")),
+                        ],
+                        true,
+                    );
+                } else if i == 1 {
+                    assert!(req["messages"].to_string().contains("lookup1"));
+                    assert!(req["messages"].to_string().contains("行1"));
+                    sse(
+                        &mut s,
+                        vec![
+                            event(json!({"content":"金额"}), None),
+                            event(json!({"content":"12800 元"}), None),
+                            event(json!({}), Some("stop")),
+                        ],
+                        true,
+                    );
+                } else {
+                    sse(&mut s, vec![event(json!({"content":"残缺"}), None)], false);
+                }
+            }
+        });
+        let seen = std::sync::Mutex::new(Vec::new());
+        let collect = |s: &str| seen.lock().unwrap().push(s.to_owned());
+        for turn in 0..2 {
+            let result = tokio::time::timeout(
+                Duration::from_secs(8),
+                analyze(
+                    &url,
+                    "test",
+                    vec![example("合同 12800 元")],
+                    "核对",
+                    "",
+                    None,
+                    &mut TokenCache::new(),
+                    Some(&collect),
+                ),
+            )
+            .await?;
+            if turn == 0 {
+                assert_eq!(result?.answer, "金额12800 元");
+                let chunks = seen.lock().unwrap();
+                assert!(chunks.iter().any(|s| s == "金额"));
+                assert_eq!(chunks.last().unwrap(), "金额12800 元");
+                assert!(chunks.iter().all(|s| "金额12800 元".starts_with(s)));
+            } else {
+                assert!(result.is_err(), "interrupted preview was accepted");
+            }
+        }
+        mock.join().unwrap();
+        Ok(())
+    }
     #[tokio::test]
     async fn six_sections_use_one_final_pass() -> Result<()> {
         let socket = TcpListener::bind("127.0.0.1:0")?;
@@ -670,18 +850,18 @@ mod protocol {
                     let prompt=req.1["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
                     let content=if calls<=6 {
                         assert!(prompt.contains(&format!("原文{calls}")));
+                        assert_ne!(req.1["stream"],true);
                         format!("依据{calls} {}", "甲".repeat(300))
                     }else{
                         assert!(prompt.contains("作最终回答"));
+                        assert_eq!(req.1["stream"],true);
                         for i in 1..=6 {assert!(prompt.contains(&format!("依据{i}")));}
-                        "六段齐全".to_owned()
+                        sse(&mut stream,vec![event(json!({"content":"六段齐全"}),None),event(json!({}),Some("stop"))],true);
+                        return tokens;
                     };
                     json!({"id":"mock","model":"doclens","object":"chat.completion","created":123,"choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})
                 }.to_string();
                 write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
-                if calls == 7 {
-                    return tokens;
-                }
             }
         });
         let docs = (1..=6)
@@ -697,6 +877,7 @@ mod protocol {
                 "",
                 None,
                 &mut TokenCache::new(),
+                Some(&|s| assert_eq!(s, "六段齐全")),
             ),
         )
         .await??;
@@ -756,6 +937,7 @@ mod protocol {
                 "前轮约定",
                 None,
                 &mut TokenCache::new(),
+                None,
             ),
         )
         .await??;

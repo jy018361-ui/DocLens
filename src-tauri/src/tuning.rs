@@ -47,8 +47,53 @@ fn choices(max: usize) -> Vec<usize> {
     v.dedup();
     v
 }
-fn slot() -> String {
-    format!("cpu:13361:Q4KM:{}", capacity())
+fn slot(mask: Option<usize>) -> String {
+    match mask {
+        Some(m) => format!("cpu:13361:Q4KM:perf:{m:x}"),
+        None => format!("cpu:13361:Q4KM:{}", capacity()),
+    }
+}
+fn limit(mask: Option<usize>) -> usize {
+    mask.map(|m| m.count_ones() as usize)
+        .unwrap_or(usize::MAX)
+        .min(capacity())
+}
+#[derive(Debug, Copy, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Options {
+    pub stream: bool,
+    pub ngram: bool,
+    pub performance: bool,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            stream: true,
+            ngram: false,
+            performance: false,
+        }
+    }
+}
+impl Options {
+    pub fn read(available: Option<usize>) -> Self {
+        let mut opts = work::data()
+            .ok()
+            .and_then(|c| work::get(&c, "inference:options:1"))
+            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+            .unwrap_or_default();
+        opts.performance &= available.is_some();
+        opts
+    }
+    pub fn save(&self) -> Result<()> {
+        work::put(
+            &work::data()?,
+            "inference:options:1",
+            &serde_json::to_string(self)?,
+        )
+    }
+    pub fn mask(&self, available: Option<usize>) -> Option<usize> {
+        available.filter(|_| self.performance)
+    }
 }
 impl Default for Profile {
     fn default() -> Self {
@@ -62,21 +107,29 @@ impl Default for Profile {
         }
     }
 }
-pub fn load() -> Profile {
+pub fn load(mask: Option<usize>) -> Profile {
     work::data()
         .ok()
-        .and_then(|c| work::get(&c, &slot()))
+        .and_then(|c| work::get(&c, &slot(mask)))
         .and_then(|s| serde_json::from_str::<Profile>(&s).ok())
         .filter(|p| {
             BATCHES.contains(&p.ubatch)
                 && [p.prompt, p.generation]
                     .iter()
-                    .all(|n| (1..=capacity()).contains(n))
+                    .all(|n| (1..=limit(mask)).contains(n))
         })
-        .unwrap_or_default()
+        .unwrap_or_else(|| Profile {
+            generation: limit(mask).min(4),
+            prompt: limit(mask).min(4),
+            ..Default::default()
+        })
 }
-pub fn save(profile: &Profile) -> Result<()> {
-    work::put(&work::data()?, &slot(), &serde_json::to_string(profile)?)
+pub fn save(profile: &Profile, mask: Option<usize>) -> Result<()> {
+    work::put(
+        &work::data()?,
+        &slot(mask),
+        &serde_json::to_string(profile)?,
+    )
 }
 #[derive(Deserialize)]
 struct Sample {
@@ -159,7 +212,12 @@ fn select_batch(mut profile: Profile, samples: &[Sample]) -> Result<Profile> {
     profile.batches = rows;
     Ok(profile)
 }
-pub fn benchmark(app: tauri::AppHandle, profile: Profile, long: bool) -> Result<Profile> {
+pub fn benchmark(
+    app: tauri::AppHandle,
+    profile: Profile,
+    long: bool,
+    mask: Option<usize>,
+) -> Result<Profile> {
     let dir = root();
     let model = dir.join("models").join(MODEL);
     ensure!(
@@ -169,7 +227,7 @@ pub fn benchmark(app: tauri::AppHandle, profile: Profile, long: bool) -> Result<
     let list = if long {
         vec![profile.prompt]
     } else {
-        choices(capacity())
+        choices(limit(mask))
     };
     let sizes = if long { &BATCHES[..] } else { &BATCHES[..1] };
     let batches = sizes
@@ -217,6 +275,7 @@ pub fn benchmark(app: tauri::AppHandle, profile: Profile, long: bool) -> Result<
         .stderr(Stdio::null())
         .spawn()
         .context("无法启动 llama-bench，请检查程序文件")?;
+    crate::cpu::bind(&mut proc, mask)?;
     let stdout = proc.stdout.take().unwrap();
     let reader = std::thread::spawn(move || {
         let mut rows = vec![];
@@ -285,6 +344,8 @@ pub struct Counters {
     prompt_s: f64,
     gen_n: f64,
     gen_s: f64,
+    draft: Option<u64>,
+    accepted: Option<u64>,
 }
 #[derive(Serialize, Debug)]
 pub struct Rates {
@@ -292,6 +353,8 @@ pub struct Rates {
     generation_s: f64,
     prompt_tokens: u64,
     generation_tokens: u64,
+    draft: Option<u64>,
+    accepted: Option<u64>,
 }
 impl Counters {
     pub fn parse(s: &str) -> Option<Self> {
@@ -313,6 +376,8 @@ impl Counters {
             prompt_s: get("llamacpp:prompt_seconds_total")?,
             gen_n: get("llamacpp:tokens_predicted_total")?,
             gen_s: get("llamacpp:tokens_predicted_seconds_total")?,
+            draft: get("llamacpp:spec_decode_num_draft_tokens_total").map(|n| n as u64),
+            accepted: get("llamacpp:spec_decode_num_accepted_tokens_total").map(|n| n as u64),
         })
     }
     pub fn delta(self, prev: Self) -> Option<Rates> {
@@ -323,7 +388,13 @@ impl Counters {
         {
             return None;
         }
+        let diff = |now: Option<u64>, old: Option<u64>| now?.checked_sub(old?);
+        let draft = diff(self.draft, prev.draft);
+        let accepted =
+            diff(self.accepted, prev.accepted).filter(|&n| draft.is_some_and(|d| n <= d));
         Some(Rates {
+            draft,
+            accepted,
             prompt_s: self.prompt_s - prev.prompt_s,
             generation_s: self.gen_s - prev.gen_s,
             prompt_tokens: (self.prompt - prev.prompt) as u64,
@@ -335,6 +406,18 @@ impl Counters {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_cpu_profiles() {
+        assert_ne!(slot(Some(3)), slot(None));
+        assert!(choices(limit(Some(3))).iter().all(|n| *n <= 2));
+        let opt = Options {
+            performance: true,
+            ..Default::default()
+        };
+        assert_eq!(opt.mask(None), None);
+        assert_eq!(opt.mask(Some(3)), Some(3));
+        assert!(Options::default().stream && !Options::default().ngram);
+    }
     #[test]
     fn independent_threads_and_partial_results() -> Result<()> {
         assert_eq!(choices(8), vec![2, 4, 6, 8]);
@@ -394,6 +477,15 @@ mod tests {
         let rate = counters(90).delta(counters(30)).unwrap();
         assert_eq!(rate.generation_tokens, 60);
         assert_eq!(rate.generation_s, 3.);
+        assert!(rate.draft.is_none());
+        let mut before = counters(30);
+        let mut after = counters(90);
+        before.draft = Some(32);
+        before.accepted = Some(20);
+        after.draft = Some(48);
+        after.accepted = Some(25);
+        let delta = after.delta(before).unwrap();
+        assert_eq!((delta.draft, delta.accepted), (Some(16), Some(5)));
         assert!(counters(30).delta(counters(90)).is_none());
         assert!(Counters::parse("unavailable").is_none());
     }

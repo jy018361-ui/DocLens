@@ -1,6 +1,6 @@
 [package]
 name="doclens"
-version="0.3.2"
+version="0.3.3"
 edition="2024"
 [build-dependencies]
 tauri-build="2"
@@ -19,9 +19,10 @@ image={version="0.25", default-features=false, features=["png","jpeg","bmp","tif
 ort={version="=2.0.0-rc.12",default-features=false,features=["std","load-dynamic","api-20"]}
 uuid={version="1",features=["v4"]}
 reqwest={version="0.13",default-features=false,features=["json","native-tls","system-proxy"]}
+futures-util={version="0.3",default-features=false,features=["std"]}
 rig-core={version="=0.36.0",default-features=false, features=["reqwest"]}
 tokio={version="1",features=["time","macros","rt-multi-thread"]}
-windows={version="0.61",features=["Data_Pdf","Storage_Streams","Win32_System_WinRT"]}
+windows={version="0.61",features=["Data_Pdf","Storage_Streams","Win32_System_WinRT","Win32_System_SystemInformation","Win32_System_Threading"]}
 calamine={version="=0.36.0",features=["dates"]}
 quick-xml="=0.41.0"
 zip={version="=8.6.0",default-features=false,features=["deflate"]}

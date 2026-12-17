@@ -820,13 +820,14 @@ dependencies = [
 
 [[package]]
 name = "doclens"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "calamine",
  "chrono",
  "csv",
  "encoding_rs",
+ "futures-util",
  "image",
  "ort",
  "pdfplumber",

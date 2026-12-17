@@ -3,6 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 type Score = { threads: number; prompt: number; generation: number };
 export type Perf = {
   loaded: boolean;
+  fast_threads: number;
+  options: { stream: boolean; ngram: boolean; performance: boolean };
   profile: {
     warm: boolean;
     prompt: number;
@@ -14,6 +16,11 @@ export type Perf = {
 };
 export type Stats = {
   elapsed: number;
+  first_s?: number;
+  stream?: boolean;
+  performance?: boolean;
+  ngram?: boolean;
+  fallback?: boolean;
   output_tokens: number | null;
   load_s: number;
   warm: boolean;
@@ -28,6 +35,8 @@ export type Stats = {
     generation_s: number;
     prompt_tokens: number;
     generation_tokens: number;
+    draft?: number | null;
+    accepted?: number | null;
   };
 };
 const speed = (tokens: number, s: number) =>
@@ -41,12 +50,19 @@ export function Times({ stats: s }: { stats: Stats }) {
         {s.output_tokens
           ? "整轮 " + speed(s.output_tokens, s.elapsed) + "　"
           : ""}
+        {s.first_s !== undefined && <>首段文字 {s.first_s.toFixed(1)} 秒　</>}
         {s.warm ? "已复用模型" : "加载 " + s.load_s.toFixed(1) + " 秒"}
         {r ? "　生成 " + speed(r.generation_tokens, r.generation_s) : ""}
       </summary>
       {s.output_tokens && (
         <div>
           最终回答 {s.output_tokens} token · 整轮速度按最终回答除以总用时计算
+        </div>
+      )}
+      {s.stream !== undefined && (
+        <div>
+          {s.stream ? "流式输出" : "完整输出"} · {s.performance ? "仅性能核" : "系统调度"} ·{" "}
+          {s.fallback ? "启动失败，已回退普通解码" : s.ngram ? "已请求 N-gram 推测解码" : "普通解码"}
         </div>
       )}
       {s.segments !== undefined && (
@@ -65,6 +81,13 @@ export function Times({ stats: s }: { stats: Stats }) {
             生成 {r.generation_tokens} token · {r.generation_s.toFixed(1)} 秒 ·{" "}
             {speed(r.generation_tokens, r.generation_s)} · {s.threads} 线程
           </div>
+          {s.ngram && r.draft != null && r.accepted != null && (
+            <div>
+              {r.draft === 0
+                ? "本轮未产生推测候选，按普通方式生成。"
+                : `推测候选 ${r.draft} token · 采纳 ${r.accepted} token（${(100 * r.accepted / r.draft).toFixed(1)}%）`}
+            </div>
+          )}
           <div>
             引擎统计含分段摘要和工具调用。总用时从点击发送算起，含模型加载、读入与汇总。
           </div>
@@ -116,8 +139,30 @@ export function Speed({
           </div>
         )}
       </div>
+      {info && (
+        <fieldset className="mt-3 space-y-2 text-sm">
+          {([
+            ["stream", "流式输出", info.options.stream, "边生成边预览，完成后可复制和导出。"],
+            ["ngram", "N-gram 推测解码（实验）", info.options.ngram,
+              "适合原文摘录。重复少时可能变慢，无需额外模型。"],
+            ["cores", "仅使用性能核", info.options.performance,
+              info.fast_threads
+                ? `可用 ${info.fast_threads} 个性能核逻辑线程。两种调度分别保存测速结果。`
+                : "没有可单独使用的性能核，保持系统调度。"],
+          ] as const).map(([key, label, checked, hint]) => (
+            <label key={key} className="flex items-start gap-2 py-1">
+              <input type="checkbox" className="accent-teal-700 mt-1"
+                style={{ width: "auto" }} data-testid={key}
+                checked={checked} onChange={() => run(key)}
+                disabled={blocked || (key === "cores" && !info.fast_threads)}
+              />
+              <span>{label}<span className="block text-xs leading-5 text-slate-500">{hint}</span></span>
+            </label>
+          ))}
+        </fieldset>
+      )}
       <p className="text-sm">
-        建议接通电源，关闭高负载程序。先测线程，再按需测长文读入。使用本机模型和合成数据，测速期间可停止。
+        接通电源后先测线程，再按需测长文读入。合成测速不评估推测解码，请用同一份文档比较整轮耗时。
       </p>
       {p && p.scores.length > 0 && (
         <table className="w-full text-center text-sm mb-3">

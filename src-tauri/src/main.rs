@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod agent;
 mod app;
+mod cpu;
 mod document;
 mod formats;
 mod ocr;

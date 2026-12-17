@@ -9,6 +9,8 @@ const q = s=>w.document.querySelector(s);
 const click = async s=>{assert(q(s)&&!q(s).disabled,s);q(s).click();await wait()};
 let installed=false, deny=false, clipboard="",tuned=false,batched=false;
 Object.defineProperty(w.navigator,"clipboard",{value:{writeText:async t=>{clipboard=t}}});
+const opts={stream:true,ngram:false,performance:false};
+let finishPreview,fast=4;
 const probes=[], installs=[],updates=[];
 const calls=[], chats=new Map(), listeners={}, callbacks=[], controls=[];
 let paths=["D:/合同.png","D:/流水.xlsx"], version=0, slow=true;
@@ -29,7 +31,9 @@ w.__TAURI_INTERNALS__={
       case "performance":
         if(p.action==="tune"){tuned=true;await wait(70)}
         if(p.action==="batch"){batched=true;await wait(70)}
-        return {loaded:false,profile:{warm:true,generation:4,prompt:tuned?8:4,ubatch:batched?256:512,batches:batched?[{size:512,prompt:40},{size:256,prompt:45},{size:128,prompt:37}]:[],scores:tuned?[{threads:4,generation:25,prompt:36},{threads:8,generation:23,prompt:41}]:[]}};
+        if(p.action==="cores")opts.performance=!opts.performance;
+        if(p.action==="stream"||p.action==="ngram")opts[p.action]=!opts[p.action];
+        return {loaded:false,options:{...opts},fast_threads:fast,profile:{warm:true,generation:4,prompt:tuned?8:4,ubatch:batched?256:512,batches:batched?[{size:512,prompt:40},{size:256,prompt:45},{size:128,prompt:37}]:[],scores:tuned?[{threads:4,generation:25,prompt:36},{threads:8,generation:23,prompt:41}]:[]}};
       case "model_progress":return [16777216,20542732576,false,false,null];
       case "test_source":probes.push(p.source); if(deny) throw "测试文件头部 · 下载入口 www.modelscope.cn · HTTP 403。请求被拒。"; if(p.source==="huggingface") throw "无法连接"; return;
       case "install_model":installs.push(p);installed=true;return;
@@ -49,7 +53,14 @@ w.__TAURI_INTERNALS__={
         return {name,key:name+version,sections:part(name)};
       }
       case "read_source":return {sections:part(p.name)};
-      case "analyze":calls.push(p);return {answer:"**已核对**\n\n|金额|编号|\n|---|---|\n|120|甲|",stats:{segments:6,summaries:6,reused:2,ubatch:256,output_tokens:20,load_s:0,warm:true,batch:8,threads:4,rates:{prompt_tokens:80,prompt_s:2,generation_tokens:100,generation_s:4}}};
+      case "analyze":
+        calls.push(p);
+        if(calls.length===1 || p.task==="取消预览"){
+          listeners["answer-preview"]({payload:{id:p.requestId,text:"临时回答"}});
+          listeners["answer-preview"]({payload:{id:"previous",text:"其他会话"}});
+          await new Promise(r=>{finishPreview=r});
+        }
+        return {answer:"**已核对**\n\n|金额|编号|\n|---|---|\n|120|甲|",stats:{stream:true,performance:opts.performance,ngram:opts.ngram,segments:6,summaries:6,reused:2,ubatch:256,output_tokens:20,load_s:0,warm:true,batch:8,threads:4,rates:{draft:32,accepted:8,prompt_tokens:80,prompt_s:2,generation_tokens:100,generation_s:4}}};
       default:throw new Error(cmd);
     }
   }
@@ -107,8 +118,18 @@ async function test(){
   assert.equal(installs[0].source,"gitcode");assert.equal(installs[0].lanes,4);
   assert.equal(installs[0].local,false);
   assert(q(".dialog").textContent.includes("已就绪"));
+  assert(q('[data-testid="stream"]').checked && !q('[data-testid="ngram"]').checked);
+  await click('[data-testid="stream"]');
+  assert(!q('[data-testid="stream"]').checked);
+  await click('[data-testid="stream"]');
+  await click('[data-testid="ngram"]');
+  await click('[data-testid="cores"]');
+  assert(q('[data-testid="cores"]').checked && q('[data-testid="ngram"]').checked);
+  await click('[data-testid="cores"]');
+  fast=0;
   await click('[data-testid="tune"]');
   await wait(160);
+  assert(q('[data-testid="cores"]').disabled);
   assert(tuned&&q(".dialog table").textContent.includes("41.0"));
   assert(q(".dialog").textContent.includes("读入 8 线程"));
   await click('[data-testid="batch"]');
@@ -128,6 +149,18 @@ async function test(){
   assert(q(".source").textContent.includes("合同.png"));
   await click(".preview button");
   await send("核对所有资料");
+  assert(calls[0].requestId && q('[data-testid="draft"]').textContent.includes("临时回答"));
+  assert(!q("article").textContent.includes("其他会话"));
+  assert(!q("article .output"));
+  assert(!JSON.stringify([...chats.values()]).includes("临时回答"));
+  finishPreview();await wait(120);
+  listeners["answer-preview"]({payload:{id:calls[0].requestId,text:"迟到的内容"}});
+  await wait();
+  assert(!q('[data-testid="draft"]')&&!q("article").textContent.includes("迟到的内容"));
+  assert(q("details summary").textContent.includes("首段文字"));
+  assert(q("details").textContent.includes("N-gram"));
+  assert(q("details").textContent.includes("采纳 8 token（25.0%）"));
+  console.log("PASS: decoding and core settings, live text, scoped preview, final-only persistence");
   assert.equal(calls[0].sources.length,2);
   assert(calls[0].session&&q("details summary").textContent.includes("25.0 token/s"));
   assert(q("details").textContent.includes("整轮"));
@@ -151,6 +184,14 @@ async function test(){
   assert.equal(calls[2].sources.length,3);
   assert.equal(calls[2].past,"");
   assert.equal(calls[2].sources[2][1],"合同.png1");
+  await send("取消预览");
+  assert(q('[data-testid="draft"]'));
+  await click(".progress button:last-child");
+  finishPreview(); await wait(100);
+  assert(!q('[data-testid="draft"]'));
+  assert(q("article:last-of-type .error").textContent.includes("已取消分析"));
+  assert(!JSON.stringify([...chats.values()]).includes("临时回答"));
+  console.log("PASS: cancelled preview cannot become a completed turn");
   paths=["D:/错误.bad"];
   await click('button[title="添加文件"]');
   await input("未完整时禁止发送");

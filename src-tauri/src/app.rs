@@ -1,3 +1,4 @@
+use crate::tuning::{self, Options};
 use crate::{
     agent::{MODEL, Server},
     document,
@@ -6,7 +7,7 @@ use crate::{
 use anyhow::{Context, Result};
 use rust_xlsxwriter::Workbook;
 use std::path::{Path, PathBuf};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 type Service = tokio::sync::Mutex<Option<Server>>;
 pub fn root() -> PathBuf {
@@ -75,17 +76,37 @@ async fn performance(
         let mut guard = state
             .try_lock()
             .map_err(|_| anyhow::anyhow!("当前正在推理或测速，请稍后再试"))?;
-        let mut p = crate::tuning::load();
+        let available = crate::cpu::performance_mask();
+        let mut options = Options::read(available);
+        let mask = options.mask(available);
+        let mut p = tuning::load(mask);
         if action == "tune" || action == "batch" {
             guard.take();
             let long = action == "batch";
-            p = tauri::async_runtime::spawn_blocking(move || {
-                crate::tuning::benchmark(app, p, long)
-            })
-            .await??;
+            p = tauri::async_runtime::spawn_blocking(move || tuning::benchmark(app, p, long, mask))
+                .await??;
         } else if action == "reset" {
             guard.take();
-            p = crate::tuning::Profile::default();
+            p = tuning::Profile::default();
+            options = Options::default();
+            if let Some(m) = available {
+                let mut perf = p.clone();
+                perf.generation = perf.generation.min(m.count_ones() as usize);
+                perf.prompt = perf.generation;
+                tuning::save(&perf, available)?;
+            }
+        } else if action == "stream" {
+            options.stream = !options.stream;
+        } else if action == "ngram" {
+            guard.take();
+            options.ngram = !options.ngram;
+        } else if action == "cores" {
+            anyhow::ensure!(available.is_some(), "未检测到可单独调度的性能核");
+            guard.take();
+            options.performance = !options.performance;
+            let warm = p.warm;
+            p = tuning::load(options.mask(available));
+            p.warm = warm;
         } else if action == "toggle" {
             p.warm = !p.warm;
             if !p.warm {
@@ -96,10 +117,21 @@ async fn performance(
         } else {
             anyhow::ensure!(action == "status", "未知性能设置")
         }
-        if matches!(action.as_str(), "tune" | "batch" | "reset" | "toggle") {
-            crate::tuning::save(&p)?
+        if matches!(
+            action.as_str(),
+            "tune" | "batch" | "reset" | "toggle" | "cores"
+        ) {
+            tuning::save(&p, options.mask(available))?
         }
-        Ok::<_, anyhow::Error>(serde_json::json!({"profile":p,"loaded":guard.is_some()}))
+        if matches!(action.as_str(), "reset" | "stream" | "ngram" | "cores") {
+            options.save()?;
+        }
+        Ok::<_, anyhow::Error>(serde_json::json!({
+            "profile": p,
+            "loaded": guard.is_some(),
+            "options": options,
+            "fast_threads": available.map(usize::count_ones).unwrap_or(0)
+        }))
     }
     .await;
     result.map_err(|e| format!("{e:#}"))
@@ -124,9 +156,13 @@ async fn analyze(
     task: String,
     past: String,
     session: String,
+    request_id: String,
 ) -> Result<serde_json::Value, String> {
     let mut guard = state.lock().await;
-    let profile = crate::tuning::load();
+    let available = crate::cpu::performance_mask();
+    let options = Options::read(available);
+    let mask = options.mask(available);
+    let profile = tuning::load(mask);
     let result = async {
         let docs = sources
             .into_iter()
@@ -144,12 +180,25 @@ async fn analyze(
             "存在未读取的文件，请检查原文"
         );
         crate::work::gate().await?;
-        let warm = profile.warm && guard.as_mut().is_some_and(|s| s.reusable(&session));
+        let warm = profile.warm
+            && guard
+                .as_mut()
+                .is_some_and(|s| s.mask == mask && s.reusable(&session));
         let start = std::time::Instant::now();
         if !warm {
             guard.take();
             crate::work::progress(Some(&app), "加载 Qwen", 0, 0, "本机 CPU 推理");
-            *guard = Some(Server::start(&root(), &profile, session).await?);
+            let initial =
+                Server::start(&root(), &profile, session.clone(), options.ngram, mask).await;
+            *guard = Some(match initial {
+                Ok(s) => s,
+                Err(_) if options.ngram => {
+                    crate::work::gate().await?;
+                    crate::work::progress(Some(&app), "重试加载", 0, 0, "尝试关闭推测解码");
+                    Server::start(&root(), &profile, session, false, mask).await?
+                }
+                Err(e) => return Err(e),
+            });
         } else {
             crate::work::progress(Some(&app), "复用本地模型", 0, 0, "准备资料");
         }
@@ -160,21 +209,47 @@ async fn analyze(
         };
         let server = guard.as_mut().unwrap();
         let before = server.counters().await;
+        let preview = |text: &str| {
+            let _ = app.emit_to(
+                "main",
+                "answer-preview",
+                serde_json::json!({"id":request_id,"text":text}),
+            );
+        };
         let crate::agent::Analysis {
             answer,
             segments,
             summaries,
             reused,
-        } = server.run(&app, docs, &task, &past).await?;
+        } = server
+            .run(
+                &app,
+                docs,
+                &task,
+                &past,
+                if options.stream { Some(&preview) } else { None },
+            )
+            .await?;
+        crate::work::gate().await?;
         let output_tokens = server.output_tokens(&answer).await;
         let rates = if let Some(prev) = before {
             server.counters().await.and_then(|v| v.delta(prev))
         } else {
             None
         };
-        Ok::<_, anyhow::Error>(
-            serde_json::json!({"answer":answer,"stats":{"segments":segments,"summaries":summaries,"reused":reused,"ubatch":profile.ubatch,"output_tokens":output_tokens,"load_s":load_s,"warm":warm,"rates":rates,"threads":profile.generation,"batch":profile.prompt}}),
-        )
+        Ok::<_, anyhow::Error>(serde_json::json!({
+            "answer": answer,
+            "stats": {
+                "stream": options.stream,
+                "ngram": server.ngram,
+                "fallback": options.ngram && !server.ngram,
+                "performance": server.mask.is_some(),
+                "segments": segments, "summaries": summaries, "reused": reused,
+                "ubatch": profile.ubatch, "output_tokens": output_tokens,
+                "load_s": load_s, "warm": warm, "rates": rates,
+                "threads": profile.generation, "batch": profile.prompt
+            }
+        }))
     };
     let answer =
         tokio::select! {r=result=>r,_=crate::work::interrupt()=>Err(anyhow::anyhow!("已取消分析"))};
