@@ -7,6 +7,13 @@ out = Path(__file__).resolve().parents[1] / 'assets' / 'fixtures'
 out.mkdir(exist_ok=True)
 pic = str(out.parent / "sample.png")
 im=Image.open(pic)
+sample=out.parent/'sample.pdf'
+if not sample.exists():
+ with fitz.open() as demo:
+  for _ in range(2):
+   page=demo.new_page(width=im.width,height=im.height)
+   page.insert_image(page.rect,filename=pic)
+  demo.save(sample)
 im.save(out/'two.tiff',save_all=True,append_images=[im.copy()])
 d=docx.Document()
 d.add_paragraph('合同条款 A & B')

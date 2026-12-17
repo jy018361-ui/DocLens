@@ -1,0 +1,72 @@
+name: Build and release DocLens
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+concurrency:
+  group: doclens-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'jy018361-ui/DocLens'
+    runs-on: windows-2025
+    timeout-minutes: 65
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check version and branch
+        run: |
+          $v=(Get-Content src-tauri/tauri.conf.json -Raw|ConvertFrom-Json).version
+          if($v -notmatch '^\d+\.\d+\.\d+$' -or !(Select-String -LiteralPath src-tauri/Cargo.toml -SimpleMatch -Quiet -Pattern ('version="'+$v+'"'))){throw 'Application version mismatch'}
+          if($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$v"){throw 'Version and tag must match'}
+          git merge-base --is-ancestor HEAD origin/main
+          if($LASTEXITCODE){throw 'Release must be built from main'}
+          node --version
+          rustc --version
+      - name: Restore build dependencies
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry
+            src-tauri/target/release
+          key: windows-2025-rust-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: windows-2025-rust-
+      - name: Collect pinned runtime and synthetic OCR samples
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./packaging/ci-deps.ps1
+      - name: Build UI and test IPC
+        run: |
+          npm ci
+          if($LASTEXITCODE){throw 'npm ci'}
+          npm run build
+          if($LASTEXITCODE){throw 'frontend'}
+          node packaging/smoke.cjs
+      - name: Build Rust application and tests
+        run: |
+          cargo build --locked --release --manifest-path src-tauri/Cargo.toml
+          if($LASTEXITCODE){throw 'cargo build'}
+          cargo test --locked --release --manifest-path src-tauri/Cargo.toml --no-run
+      - name: Package and verify Windows x64
+        run: |
+          ./packaging/package.ps1 -Setup -BuildOnly
+          ./packaging/verify.ps1 -Setup -BuildOnly
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-x64
+          path: |
+            发布/*-Portable.zip
+            发布/*-Setup.exe
+            发布/update-check.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2

@@ -1,5 +1,5 @@
 #requires -Version 7
-param([switch]$Initialize)
+param([switch]$Initialize,[switch]$CIKey)
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 $vault=Join-Path $env:LOCALAPPDATA 'DocLens-Release'
@@ -7,7 +7,14 @@ $key=Join-Path $vault 'signing-p256.dpapi'
 $pub=Join-Path $root 'src-tauri/update.pub'
 $ec=[Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::nistP256)
 try {
- if($Initialize) {
+ if($CIKey){
+   if($Initialize -or !$env:DOCLENS_CI_P256 -or $env:GITHUB_ACTIONS -ne 'true'){throw '缺少 CI 签名配置'}
+   $pub=Join-Path $root 'src-tauri/update-ci.pub'
+   $secret=[Convert]::FromBase64String($env:DOCLENS_CI_P256)
+   Remove-Item Env:DOCLENS_CI_P256
+   $used=0
+   $ec.ImportPkcs8PrivateKey($secret,[ref]$used)
+ } elseif($Initialize) {
    if((Test-Path -LiteralPath $key) -or (Test-Path -LiteralPath $pub)){throw '密钥已存在，不能覆盖'}
    New-Item -ItemType Directory -Force -Path $vault | Out-Null
    $sealed=[Security.Cryptography.ProtectedData]::Protect($ec.ExportPkcs8PrivateKey(),$null,'CurrentUser')

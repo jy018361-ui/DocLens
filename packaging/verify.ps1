@@ -1,5 +1,5 @@
 #requires -Version 7
-param([switch]$Setup)
+param([switch]$Setup,[switch]$BuildOnly)
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath "$PSScriptRoot\.."
 $version=(Get-Content 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).version
@@ -44,6 +44,10 @@ Copy-Item -LiteralPath $test.FullName -Destination "$root/tests/check.exe"
 Copy-Item "$root/*.dll" "$root/tests"
 Push-Location $testdir
 try{ & ./check.exe @testFlags | Out-Host; if($LASTEXITCODE){throw '测试失败'}}finally{Pop-Location}
+if($BuildOnly){
+ Copy-Item -LiteralPath "$root/tests/check.exe" -Destination "发布/update-check.exe"
+ return
+}
 $trial=Join-Path $check "update-test"
 New-Item -ItemType Directory -Path $trial,"$trial/models","$trial/data" |Out-Null
 New-Item -ItemType File -Path "$trial/test-only.marker","$trial/models/dummy.gguf","$trial/data/keep.txt"|Out-Null

@@ -12,6 +12,7 @@ use tauri_plugin_dialog::DialogExt;
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const PUBLIC: &str = include_str!("../update.pub");
 
+const CI_PUBLIC: &str = include_str!("../update-ci.pub");
 const LIMIT: u64 = 256 * 1024 * 1024;
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static START_ERROR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -98,7 +99,7 @@ fn pending(dir: &Path) -> PathBuf {
 }
 fn parse(raw: &[u8]) -> Result<Release> {
     let m: Release = serde_json::from_slice(raw).context("无法识别更新清单")?;
-    m.verify(PUBLIC)?;
+    m.verify(PUBLIC).or_else(|_| m.verify(CI_PUBLIC))?;
     Ok(m)
 }
 fn prepare(dir: &Path, m: &Release, data: &[u8]) -> Result<()> {

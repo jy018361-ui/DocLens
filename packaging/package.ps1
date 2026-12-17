@@ -1,5 +1,5 @@
 #requires -Version 7
-param([switch]$Setup,[string]$WebView = "$PSScriptRoot\deps\MicrosoftEdgeWebView2RuntimeInstallerX64.exe")
+param([switch]$Setup,[switch]$BuildOnly,[string]$WebView = "$PSScriptRoot\deps\MicrosoftEdgeWebView2RuntimeInstallerX64.exe")
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath "$PSScriptRoot\.."
 $version=(Get-Content 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).version
@@ -30,8 +30,12 @@ foreach($lib in 'msvcp140.dll','msvcp140_1.dll','vcruntime140.dll','vcruntime140
 }
 Copy-Item 'packaging/notices/*' "$root/notices"
 $ort=Join-Path $HOME 'AppData/Local/Programs/Python/Python312/Lib/site-packages/onnxruntime'
-Copy-Item -LiteralPath "$ort/LICENSE" -Destination "$root/notices/ONNX-Runtime.txt"
-Copy-Item -LiteralPath "$ort/ThirdPartyNotices.txt" -Destination "$root/notices/ONNX-ThirdParty.txt"
+if($BuildOnly){
+ Copy-Item -LiteralPath 'packaging/deps/runtime/notices/ONNX-Runtime.txt','packaging/deps/runtime/notices/ONNX-ThirdParty.txt' -Destination "$root/notices"
+}else{
+ Copy-Item -LiteralPath "$ort/LICENSE" -Destination "$root/notices/ONNX-Runtime.txt"
+ Copy-Item -LiteralPath "$ort/ThirdPartyNotices.txt" -Destination "$root/notices/ONNX-ThirdParty.txt"
+}
 $nodeLicenses=[Text.StringBuilder]::new()
 $lock=Get-Content 'package-lock.json' -Raw | ConvertFrom-Json -AsHashtable
 foreach($entry in $lock.packages.GetEnumerator()){
@@ -78,10 +82,12 @@ if($Setup){
  $lines+=foreach($dir in Get-ChildItem -LiteralPath $root -Directory){'RMDir "$INSTDIR\'+$dir.Name+'"'}
  Set-Content -Encoding utf8BOM -LiteralPath $filelist -Value $lines
  $setupFile=Join-Path $out "$base-Setup.exe"
- & "$env:LOCALAPPDATA/tauri/NSIS/makensis.exe" /V3 /INPUTCHARSET UTF8 "/DAPPVERSION=$version" "/DWEBVIEW=$((Resolve-Path $WebView).Path)" "/DPAYLOAD=$root" "/DFILELIST=$filelist" "/DOUT=$setupFile" 'packaging/setup.nsi'
+ $nsis=if($BuildOnly){Join-Path ${env:ProgramFiles(x86)} 'NSIS/makensis.exe'}else{"$env:LOCALAPPDATA/tauri/NSIS/makensis.exe"}
+ & $nsis /V3 /INPUTCHARSET UTF8 "/DAPPVERSION=$version" "/DWEBVIEW=$((Resolve-Path $WebView).Path)" "/DPAYLOAD=$root" "/DFILELIST=$filelist" "/DOUT=$setupFile" 'packaging/setup.nsi'
  if($LASTEXITCODE){throw '安装程序生成失败'}
  $files+=$setupFile
 }
+if($BuildOnly){Get-Item -LiteralPath $files | Format-Table Name,Length;return}
 & "$PSScriptRoot/sign-update.ps1"
 $files+="$out/latest.json"
 Get-FileHash -LiteralPath $files | ForEach-Object { $_.Hash.ToLower()+'  '+(Split-Path -Leaf $_.Path) } | Set-Content "$out/SHA256.txt" -Encoding ascii
