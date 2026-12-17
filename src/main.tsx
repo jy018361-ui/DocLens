@@ -71,7 +71,14 @@ type Turn = {
   pending?: boolean;
   stats?: Stats;
 };
-type Chat = { id: string; title: string; docs: Doc[]; turns: Turn[] };
+type Chat = {
+  memo?: string;
+  memoryFrom?: number;
+  id: string;
+  title: string;
+  docs: Doc[];
+  turns: Turn[];
+};
 type Summary = { id: string; title: string; updated: number };
 type Progress = {
   stage: string;
@@ -364,6 +371,9 @@ function App() {
   const [modal, open] = useState(""),
     [title, setTitle] = useState(""),
     [model, setModel] = useState(false),
+    [engine, setEngine] = useState<Perf>(),
+    [memoDraft, setMemoDraft] = useState(""),
+    [forget, setForget] = useState(false),
     [notice, show] = useState(""),
     [drag, setDrag] = useState(false);
   const [busy, work] = useState(""),
@@ -417,6 +427,22 @@ function App() {
     invoke<boolean>("model_status")
       .then(setModel)
       .catch(() => setModel(false));
+  useEffect(() => {
+    if (!model || busy || modal === "model") return;
+    let active = true;
+    const poll = () =>
+      invoke<Perf>("performance", { action: "status" })
+        .then((v) => {
+          if (active) setEngine(v);
+        })
+        .catch(() => {});
+    void poll();
+    const timer = setInterval(poll, 15000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [model, busy, modal, chat.id]);
   async function persist(c: Chat) {
     setChat(c);
     const slim = { ...c, docs: c.docs.map(({ sections, ...rest }) => rest) };
@@ -566,9 +592,16 @@ function App() {
     open("");
     try {
       await invoke("control", { action: 0 });
-      const result = await invoke<Perf>("performance", { action: mode, session: chat.id });
+      const result = await invoke<Perf>("performance", {
+        action: mode,
+        session: chat.id,
+      });
       if (preload) {
-        show(result.preload_s ? `模型已就绪，提前加载用时 ${result.preload_s.toFixed(1)} 秒` : "模型已就绪");
+        show(
+          result.preload_s
+            ? `模型已就绪，提前加载用时 ${result.preload_s.toFixed(1)} 秒`
+            : "模型已就绪",
+        );
         return result;
       }
       show(
@@ -585,11 +618,29 @@ function App() {
       finish();
     }
   }
-  const unload = () => invoke("release").catch(() => {});
+  const clearContext = () => invoke("clear_context").catch(() => {});
+  async function saveMemory() {
+    if (!begin("保存记忆")) return;
+    try {
+      const next = {
+        ...chat,
+        memo: memoDraft.trim(),
+        memoryFrom: forget ? chat.turns.length : chat.memoryFrom,
+      };
+      if (forget || next.memo !== chat.memo) await clearContext();
+      await persist(next);
+      open("");
+      show(forget ? "后续提问将从本轮起重新记忆" : "已保存本会话口径");
+    } catch (e) {
+      show(String(e));
+    } finally {
+      finish();
+    }
+  }
   async function restore(id: string) {
     if (!begin("恢复")) return;
     try {
-      if (id !== chat.id) await unload();
+      if (id !== chat.id) await clearContext();
       const c = await hist<Chat>("read", id);
       for (const d of c.docs)
         if (d.key) {
@@ -620,7 +671,7 @@ function App() {
   }
   function reset() {
     if (lock.current) return;
-    void unload();
+    void clearContext();
     setChat(empty());
     setTask("");
     select("");
@@ -650,7 +701,8 @@ function App() {
     };
     live.current = request;
     follow.current = true;
-    const previous = chat.turns.at(-1);
+    const remembered = chat.turns.slice(chat.memoryFrom ?? 0);
+    const previous = remembered.at(-1);
     const question =
       previous?.error?.includes("请确认口径") &&
       valid(previous) &&
@@ -684,17 +736,6 @@ function App() {
       await invoke("control", { action: 0 });
       await persist(changed({}));
       setTask("");
-      const past = chat.turns
-        .filter(
-          (m) =>
-            m.a &&
-            m.keys?.length === m.files.length &&
-            m.files.every((n, i) =>
-              docs.some((d) => d.name === n && d.key === m.keys[i]),
-            ),
-        )
-        .map((m) => "用户：" + m.q + "\n助手：" + m.a)
-        .join("\n");
       let result;
       try {
         const { answer, stats, audit, evidence } = await invoke<{
@@ -704,7 +745,7 @@ function App() {
           stats: Omit<Stats, "elapsed">;
         }>("analyze", {
           manual,
-          parent: [...chat.turns]
+          parent: [...remembered]
             .reverse()
             .find((t) => valid(t) && t.keys.length === docs.length && t.audit)
             ?.audit?.id,
@@ -712,7 +753,6 @@ function App() {
           requestId: request.id,
           sources: docs.map((d) => [d.name, d.key]),
           task: turn.instruction,
-          past,
         });
         if (stop.current) throw Error("已取消分析");
         result = changed({
@@ -780,7 +820,7 @@ function App() {
   }
   async function remove(d: Doc) {
     if (lock.current) return;
-    void unload();
+    void clearContext();
     const c = { ...chat, docs: docs.filter((x) => x !== d) };
     if (!c.docs.length && !c.turns.length) {
       await hist("delete", chat.id);
@@ -862,8 +902,14 @@ function App() {
             <span>
               Qwen3.6 · 35B
               <small>
-                <i className={model ? "on" : ""} />
-                {model ? "本地模型已安装" : "点击安装模型"}
+                <i className={model && engine?.loaded ? "on" : ""} />
+                {!model
+                  ? "点击安装模型"
+                  : busy === "提前加载" ||
+                      (busy === "分析" && prog.stage.includes("加载"))
+                    ? "模型加载中…"
+                    : (engine?.loaded ? "模型已就绪" : "按需加载") +
+                      (engine ? " · " + engine.options.window : "")}
               </small>
             </span>
             <ChevronRight />
@@ -1177,6 +1223,19 @@ function App() {
                   <BookmarkPlus />
                   存为模板
                 </button>
+                <button
+                  disabled={!!busy || !docs.length}
+                  data-testid="memory"
+                  title="本会话长期记忆和固定业务口径"
+                  onClick={() => {
+                    setMemoDraft(chat.memo ?? "");
+                    setForget(false);
+                    open("memory");
+                  }}
+                >
+                  <History />
+                  {chat.memo ? "口径已固定" : "会话记忆"}
+                </button>
                 <span className="grow" />
                 {docs.some((d) =>
                   d.sections?.some((s) => s.kind === "表格"),
@@ -1256,7 +1315,9 @@ function App() {
                 <p>Qwen3.6-35B-A3B · Q4_K_M</p>
                 {model ? (
                   <>
-                    <p>模型文件已就绪。可在提问前提前加载，等待期间可编辑问题。</p>
+                    <p>
+                      模型文件已就绪。可在提问前提前加载，等待期间可编辑问题。
+                    </p>
                     <Speed busy={!!busy} tune={tune} />
                   </>
                 ) : (
@@ -1265,6 +1326,55 @@ function App() {
                 <small>
                   建议 32 GB 或以上内存。仅解析、OCR 与导出原文无需安装大模型。
                 </small>
+              </>
+            ) : modal === "memory" ? (
+              <>
+                <h2>会话记忆</h2>
+                <p className="text-sm">
+                  仅在当前会话使用。保留近期完整问答，从较早记录中摘录业务条件和相关内容。移除或替换附件后，关联问答不再带入。
+                </p>
+                <label className="text-sm">
+                  固定业务口径
+                  <textarea
+                    data-testid="memo"
+                    className="mt-2 rounded-lg border border-slate-300 p-3"
+                    style={{ height: 125 }}
+                    maxLength={800}
+                    value={memoDraft}
+                    onChange={(e) => setMemoDraft(e.target.value)}
+                    placeholder="例如，金额按含税人民币列示，排除关联方交易。"
+                  />
+                </label>
+                <small>
+                  可选，最多 800
+                  字。适用于后续提问，本轮明确要求优先。更换附件时请复核固定口径。
+                </small>
+                <label className="row mt-4 text-sm">
+                  <input
+                    data-testid="forget"
+                    style={{ width: "auto" }}
+                    type="checkbox"
+                    checked={forget}
+                    onChange={(e) => setForget(e.target.checked)}
+                  />
+                  不再带入之前的问答与计算计划
+                </label>
+                <small>
+                  已保存的历史仍可查看。要清除固定口径，请同时清空上方内容。
+                </small>
+                <div className="row mt-4">
+                  <button
+                    className="primary"
+                    data-testid="save-memory"
+                    disabled={!!busy}
+                    onClick={saveMemory}
+                  >
+                    保存
+                  </button>
+                  <button disabled={!!busy} onClick={() => open("")}>
+                    取消
+                  </button>
+                </div>
               </>
             ) : modal === "save" ? (
               <>

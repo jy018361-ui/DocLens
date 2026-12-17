@@ -1103,7 +1103,8 @@ pub async fn prepare(
         })
         .unwrap_or_default();
     ensure!(
-        catalog.chars().count() + prev.chars().count() < 4400,
+        catalog.len() + prev.len() + task.len() + past.len()
+            < server.window.size().saturating_sub(8192),
         "目录超出规划预算，请用字段设置指定来源"
     );
     let mut error = String::new();
@@ -1112,13 +1113,7 @@ pub async fn prepare(
         work::progress(Some(app), "确认口径", turn, 3, "映射输入与计算规则");
         let prompt = format!(
             "日期 {today}\n资料目录\n{catalog}\n近期对话 {}\n前次计划 {prev}\n用户要求 {task}\n修订依据 {error}",
-            past.chars()
-                .rev()
-                .take(400)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect::<String>()
+            past.chars().rev().collect::<String>()
         );
         let raw = server.structured(SYSTEM, &prompt).await?;
         let r = parse::<Plan>(&raw).and_then(|p| {

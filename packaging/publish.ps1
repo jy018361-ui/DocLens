@@ -34,7 +34,7 @@ function Assert-DocLensRelease($Release){
 }
 $last=Get-DocLensRelease 'latest'
 if([semver]$v -le [semver]$last.tag_name.TrimStart('v')){throw 'Cannot overwrite or downgrade a release'}
-$notes='单份短文的简单问答可直接读全文，省去工具说明。新增提前加载、可切换的启动预热和处理方式统计。同一会话空闲保留模型最多 10 分钟，低内存时提前释放。沿用原有 Qwen 模型。Windows x64 · 首次安装可选 Setup.exe（含 WebView2 离线安装程序），已有 WebView2 可用 Portable.zip。模型单独下载或离线导入。0.4.0 及以前版本需手动升级一次或使用兼容的离线清单。0.4.1 起默认从 GitHub 检查签名更新。'
+$notes='默认 64K，可选 128K 和 256K。新增智能常驻、上下文缓存统计、会话记忆与固定业务口径。跨会话复用模型并清除旧上下文。32 GB 电脑建议使用 64K。沿用原有 Qwen 模型。Windows x64 · 首次安装可选 Setup.exe（含 WebView2 离线安装程序），已有 WebView2 可用 Portable.zip。模型单独下载或离线导入。0.4.0 及以前版本需手动升级一次或使用兼容的离线清单。0.4.1 起默认从 GitHub 检查签名更新。'
 gh release create $tag --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title "DocLens $v" --notes $notes --generate-notes @files
 if($LASTEXITCODE){throw 'Could not upload draft assets'}
 $drafts=@(Invoke-RestMethod -Uri "${base}?per_page=100" -Headers $headers -MaximumRedirection 0 -TimeoutSec 30 | ForEach-Object { $_ } | Where-Object { $_.tag_name -ceq $tag -and $_.draft })

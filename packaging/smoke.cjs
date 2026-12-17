@@ -10,8 +10,8 @@ const click = async s=>{assert(q(s)&&!q(s).disabled,s);q(s).click();await wait()
 let delivered, auditMode=false;
 let installed=false, deny=false, clipboard="",tuned=false,batched=false;
 Object.defineProperty(w.navigator,"clipboard",{value:{writeText:async t=>{clipboard=t}}});
-let loaded=false;
-const opts={skip_warmup:true,stream:true,ngram:false,performance:false};
+let loaded=false, cleared=0;
+const opts={window:"64K",residency:"smart",q8:false,skip_warmup:true,stream:true,ngram:false,performance:false};
 let finishPreview,fast=4;
 const probes=[], installs=[],updates=[];
 const calls=[], chats=new Map(), listeners={}, callbacks=[], controls=[];
@@ -26,15 +26,17 @@ w.__TAURI_INTERNALS__={
       case "software_update":{
         updates.push(p.action);
         const ready=p.action==="check"&&updates.includes("github");
-        return {version:"0.4.2",ready,source:p.action==="off"?"":p.action==="folder"?"D:/shared":"github",message:ready?"更新已就绪":"已是最新版本"}
+        return {version:"0.4.3",ready,source:p.action==="off"?"":p.action==="folder"?"D:/shared":"github",message:ready?"更新已就绪":"已是最新版本"}
       }
       case "startup_times":return {version:"0.4.0",stages:[["进程入口",0],["可交互",300]]};
       case "results":return p.source?{rows:[["表1 · 第 5 行","001",1,1,2,0]],count:1}:{rows:[[1,["001","20"]]],count:41};
       case "inspect_source":return {rows:[[5,[["B","001","S"]]]],count:101};
       case "deliver":delivered=p;return {sheets:1,ms:90};
       case "model_status":return installed;
-      case "release":return;
+      case "clear_context":cleared++;return;
       case "performance":
+        if(p.action==="window"||p.action==="residency")opts[p.action]=p[p.action];
+        if(p.action==="q8")opts.q8=!opts.q8;
         if(p.action==="tune"){tuned=true;await wait(70)}
         if(p.action==="batch"){batched=true;await wait(70)}
         if(p.action==="cores")opts.performance=!opts.performance;
@@ -69,12 +71,12 @@ w.__TAURI_INTERNALS__={
           listeners["answer-preview"]({payload:{id:"previous",text:"其他会话"}});
           await new Promise(r=>{finishPreview=r});
         }
-        return {answer:"**已核对**\n\n|金额|编号|\n|---|---|\n|120|甲|",stats:{stream:true,performance:opts.performance,ngram:opts.ngram,segments:6,summaries:6,reused:2,ubatch:256,output_tokens:20,load_s:0,warm:true,batch:8,threads:4,rates:{draft:32,accepted:8,prompt_tokens:80,prompt_s:2,generation_tokens:100,generation_s:4}}};
+        return {answer:"**已核对**\n\n|金额|编号|\n|---|---|\n|120|甲|",stats:{window:65536,input:3500,cached:2500,count_hits:2,pinned:true,recent:3,earlier:4,omitted:1,stream:true,performance:opts.performance,ngram:opts.ngram,segments:6,summaries:6,reused:2,ubatch:256,output_tokens:20,load_s:0,warm:true,batch:8,threads:4,rates:{draft:32,accepted:8,prompt_tokens:80,prompt_s:2,generation_tokens:100,generation_s:4}}};
       default:throw new Error(cmd);
     }
   }
 };
-const input=async s=>{const el=q("textarea");Object.getOwnPropertyDescriptor(w.HTMLTextAreaElement.prototype,"value").set.call(el,s);el.dispatchEvent(new w.Event("input",{bubbles:true}));await wait()};
+const input=async (s,selector="textarea")=>{const el=q(selector);Object.getOwnPropertyDescriptor(w.HTMLTextAreaElement.prototype,"value").set.call(el,s);el.dispatchEvent(new w.Event("input",{bubbles:true}));await wait()};
 const send=async s=>{await input(s);await click(".send")};
 const remove='button[title="从会话移出"]';
 async function test(){
@@ -130,6 +132,15 @@ async function test(){
   assert.equal(installs[0].local,false);
   assert(q(".dialog").textContent.includes("已就绪"));
   assert(q('[data-testid="stream"]').checked && !q('[data-testid="ngram"]').checked);
+  const change=async(key,val)=>{
+    const el=q('[data-testid="'+key+'"]');
+    el.value=val;el.dispatchEvent(new w.Event("change",{bubbles:true}));await wait();
+    assert.equal(opts[key],val);
+  };
+  assert.equal(q('[data-testid="window"]').value,"64K");
+  for(const v of ["128K","256K","64K"])await change("window",v);
+  for(const v of ["always","timed","smart"])await change("residency",v);
+  await click('[data-testid="q8"]');assert(opts.q8);await click('[data-testid="q8"]');
   assert(q('[data-testid="warmup"]').checked);
   await click('[data-testid="warmup"]');
   assert(!q('[data-testid="warmup"]').checked);
@@ -184,22 +195,31 @@ async function test(){
   assert(q("details").textContent.includes("中间摘要 6 份，其中复用 2 份"));
   console.log("PASS: benchmark settings, selected thread counts, per-turn timing");
   assert(q(".answer table"));
+  assert(q("details progress").value===3500 && q("details progress").max===65536);
+  assert(q("details").textContent.includes("历史摘录 4 轮"));
+  await click('[data-testid="memory"]');
+  await input("按含税口径",'[data-testid="memo"]');
+  await click('[data-testid="save-memory"]');
+  assert.equal(chats.get(calls[0].session).memo,"按含税口径");
   await click(".new");
   assert(!q(".doc"));
   await click("nav .item button");
   assert(q(".answer table"));
+  await click('[data-testid="memory"]');
+  assert.equal(q('[data-testid="memo"]').value,"按含税口径");
+  await click(".dialog .close");
   paths=["D:/票据.csv"];
   await click('button[title="添加文件"]');
   await send("补充核对");
   assert.equal(calls[1].sources.length,3);
-  assert(calls[1].past.includes("已核对"));
+  assert(!("past" in calls[1]) && cleared>=2 && loaded);
   await click(remove);
   version++;
   paths=["D:/合同.png"];
   await click('button[title="添加文件"]');
   await send("查看新版");
   assert.equal(calls[2].sources.length,3);
-  assert.equal(calls[2].past,"");
+  assert(!("past" in calls[2]) && cleared>=3 && loaded);
   assert.equal(calls[2].sources[2][1],"合同.png1");
   await send("取消预览");
   assert(q('[data-testid="draft"]'));
@@ -225,6 +245,12 @@ async function test(){
   assert(q(".preview").textContent.includes("B5"));await click(".preview button");
   await click(".ledger .green");assert.equal(delivered.id,"job1");
   await send("只看本季度");assert.equal(calls.at(-1).parent,"job1");
+  await click('[data-testid="memory"]');
+  await click('[data-testid="forget"]');
+  await click('[data-testid="save-memory"]');
+  await send("重新开始本轮");assert(!calls.at(-1).parent);
+  assert.equal(chats.get(calls.at(-1).session).memoryFrom,2);
+  console.log("PASS: window, KV precision, residency, memory scope/reset, usage and cache counters");
   await click(remove);assert(!q(".ledger"));
   console.log("PASS: field mapping, result paging, source coordinates, export, follow-up and attachment revocation");
 }

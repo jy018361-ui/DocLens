@@ -98,7 +98,8 @@ async fn performance(
     app: tauri::AppHandle,
     state: tauri::State<'_, Service>,
     action: String,
-    session: Option<String>,
+    window: Option<tuning::Window>,
+    residency: Option<tuning::Residency>,
 ) -> Result<serde_json::Value, String> {
     let result = async {
         let mut guard = state
@@ -111,16 +112,27 @@ async fn performance(
         let mut preload_s = None;
         if action == "preload" {
             anyhow::ensure!(p.warm, "请先启用同一会话保留模型");
-            let id = session
-                .as_deref()
-                .filter(|id| !id.is_empty())
-                .context("请选择会话")?;
             let (_, seconds) = tokio::select! {
-                r=ensure_loaded(&mut guard,&app,&p,options,mask,id)=>r,
+                r=ensure_loaded(&mut guard,&app,&p,options,mask,"")=>r,
                 _=crate::work::interrupt()=>Err(anyhow::anyhow!("已停止提前加载"))
             }?;
             preload_s = Some(seconds);
-            keep(&app, guard.as_mut().unwrap());
+            keep(&app, guard.as_mut().unwrap(), options.residency);
+        } else if action == "window" {
+            let next = window.context("请选择上下文大小")?;
+            if options.window != next {
+                guard.take();
+                options.window = next;
+            }
+        } else if action == "q8" {
+            guard.take();
+            options.q8 = !options.q8;
+        } else if action == "residency" {
+            options.residency = residency.context("请选择常驻策略")?;
+            p.warm = true;
+            if let Some(server) = guard.as_mut() {
+                keep(&app, server, options.residency);
+            }
         } else if action == "warmup" {
             guard.take();
             options.skip_warmup = !options.skip_warmup;
@@ -163,13 +175,13 @@ async fn performance(
         }
         if matches!(
             action.as_str(),
-            "tune" | "batch" | "reset" | "toggle" | "cores"
+            "tune" | "batch" | "reset" | "toggle" | "cores" | "residency"
         ) {
             tuning::save(&p, options.mask(available))?
         }
         if matches!(
             action.as_str(),
-            "reset" | "stream" | "ngram" | "cores" | "warmup"
+            "reset" | "stream" | "ngram" | "cores" | "warmup" | "window" | "q8" | "residency"
         ) {
             options.save()?;
         }
@@ -190,58 +202,51 @@ async fn ensure_loaded(
     profile: &tuning::Profile,
     options: Options,
     mask: Option<usize>,
-    session: &str,
+    scope: &str,
 ) -> Result<(bool, f64)> {
-    let warm = profile.warm
-        && guard
-            .as_mut()
-            .is_some_and(|s| s.mask == mask && s.reusable(session));
     let start = std::time::Instant::now();
-    if !warm {
-        guard.take();
-        crate::work::progress(Some(app), "加载 Qwen", 0, 0, "本机 CPU 推理");
-        let initial = Server::start(
-            &root(),
-            profile,
-            session.to_owned(),
-            options.ngram,
-            options.skip_warmup,
-            mask,
-        )
-        .await;
-        *guard = Some(match initial {
-            Ok(s) => s,
-            Err(_) if options.ngram => {
-                crate::work::gate().await?;
-                crate::work::progress(Some(app), "重试加载", 0, 0, "尝试关闭推测解码");
-                Server::start(
-                    &root(),
-                    profile,
-                    session.to_owned(),
-                    false,
-                    options.skip_warmup,
-                    mask,
-                )
-                .await?
-            }
-            Err(e) => return Err(e),
-        });
-    } else {
-        crate::work::progress(Some(app), "复用本地模型", 0, 0, "准备资料");
+    if let Some(server) = guard.as_mut().filter(|s| profile.warm && s.mask == mask) {
+        if server.reusable(options) && server.bind_scope(scope).await.is_ok() {
+            crate::work::progress(Some(app), "复用本地模型", 0, 0, "准备资料");
+            return Ok((true, 0.0));
+        }
     }
-    let load_s = if warm {
-        0.0
-    } else {
-        start.elapsed().as_secs_f64()
-    };
-
-    Ok((warm, load_s))
+    guard.take();
+    crate::work::progress(
+        Some(app),
+        "加载 Qwen",
+        0,
+        0,
+        &format!("本机 CPU 推理 · {}K", options.window.size() / 1024),
+    );
+    let initial = Server::start(
+        &root(),
+        profile,
+        scope.to_owned(),
+        options.ngram,
+        options,
+        mask,
+    )
+    .await;
+    *guard = Some(match initial {
+        Ok(s) => s,
+        Err(_) if options.ngram => {
+            crate::work::gate().await?;
+            crate::work::progress(Some(app), "重试加载", 0, 0, "尝试关闭推测解码");
+            Server::start(&root(), profile, scope.to_owned(), false, options, mask).await?
+        }
+        Err(e) => return Err(e),
+    });
+    Ok((false, start.elapsed().as_secs_f64()))
 }
 
-fn keep(app: &tauri::AppHandle, server: &mut Server) {
+fn keep(app: &tauri::AppHandle, server: &mut Server, policy: tuning::Residency) {
     let app = app.clone();
     let last_used = std::time::Instant::now();
     server.last_used = last_used;
+    if policy == tuning::Residency::Always {
+        return;
+    }
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
@@ -250,7 +255,7 @@ fn keep(app: &tauri::AppHandle, server: &mut Server) {
             if !guard.as_ref().is_some_and(|s| s.last_used == last_used) {
                 break;
             }
-            if crate::agent::release_idle(last_used.elapsed(), crate::engine::free_mb()) {
+            if crate::agent::release_idle(policy, last_used.elapsed(), crate::engine::free_mb()) {
                 guard.take();
                 break;
             }
@@ -264,7 +269,6 @@ async fn analyze(
     state: tauri::State<'_, Service>,
     sources: Vec<(String, String)>,
     task: String,
-    past: String,
     session: String,
     request_id: String,
     manual: Option<crate::audit::Plan>,
@@ -285,6 +289,17 @@ async fn analyze(
             !task.trim().is_empty() && task.len() <= 2400,
             "请填写要求，最多约 800 个汉字"
         );
+        let memory = crate::memory::load(&session, &sources, &task)?;
+        let past = memory.text.as_str();
+        let task = if memory.note.is_empty() {
+            task
+        } else {
+            format!(
+                "会话业务口径（本轮明确要求优先）：{}\n本轮任务：{}",
+                memory.note, task
+            )
+        };
+        let scope = document::hash(&serde_json::to_vec(&(&session, &sources))?);
         let docs = sources
             .clone()
             .into_iter()
@@ -321,7 +336,7 @@ async fn analyze(
                 &session,
                 &sources,
                 &task,
-                &past,
+                past,
                 &manual,
                 parent.as_deref(),
             )?)
@@ -333,23 +348,25 @@ async fn analyze(
                 return Ok(serde_json::json!({"answer":a["answer"],"audit":a,"reused":true}));
             }
             if let Some(p) = manual.or_else(|| job.saved.clone()) {
-                if crate::engine::free_mb() < 4096 {
+                if options.residency != tuning::Residency::Always && crate::engine::free_mb() < 4096
+                {
                     guard.take();
                 }
                 return job.finish(&app, &docs, p);
             }
         }
         let (warm, load_s) =
-            ensure_loaded(&mut guard, &app, &profile, options, mask, &session).await?;
+            ensure_loaded(&mut guard, &app, &profile, options, mask, &scope).await?;
         if let Some(job) = job {
             let plan = tokio::time::timeout(
                 std::time::Duration::from_secs(1800),
-                job.automatic(guard.as_ref().unwrap(), &app, &docs, &task, &past),
+                job.automatic(guard.as_ref().unwrap(), &app, &docs, &task, past),
             )
             .await
             .map_err(|_| anyhow::anyhow!("规划超时，已保存完成的提取步骤"))??;
             if let Some(p) = plan {
-                if crate::engine::free_mb() < 4096 {
+                if options.residency != tuning::Residency::Always && crate::engine::free_mb() < 4096
+                {
                     guard.take();
                 }
                 return job.finish(&app, &docs, p);
@@ -370,6 +387,10 @@ async fn analyze(
             segments,
             compact,
             source_chars,
+            input,
+            cached,
+            count_hits,
+            focused,
             summaries,
             reused,
         } = server
@@ -377,7 +398,7 @@ async fn analyze(
                 &app,
                 docs,
                 &task,
-                &past,
+                past,
                 if options.stream { Some(&preview) } else { None },
             )
             .await?;
@@ -392,6 +413,9 @@ async fn analyze(
             "answer": answer,"evidence":evidence,
             "stats": {
                 "stream": options.stream, "compact": compact, "source_chars": source_chars, "skip_warmup": options.skip_warmup,
+                "window": server.window.size(), "q8":server.q8,
+                "input":input, "cached":cached, "count_hits":count_hits,"focused":focused,
+                "recent": memory.recent,"earlier":memory.earlier,"omitted":memory.omitted,"pinned":!memory.note.is_empty(),
                 "ngram": server.ngram,
                 "fallback": options.ngram && !server.ngram,
                 "performance": server.mask.is_some(),
@@ -404,16 +428,26 @@ async fn analyze(
     };
     let answer =
         tokio::select! {r=result=>r,_=crate::work::interrupt()=>Err(anyhow::anyhow!("已取消分析"))};
-    if answer.is_ok() && profile.warm && guard.is_some() {
-        keep(&app, guard.as_mut().unwrap());
-    } else {
-        guard.take();
+    if let Some(server) = guard.as_mut() {
+        if !profile.warm
+            || crate::work::cancelled()
+            || (answer.is_err() && server.bind_scope("").await.is_err())
+        {
+            guard.take();
+        } else {
+            keep(&app, server, options.residency);
+        }
     }
     answer.map_err(|e| format!("{e:#}"))
 }
 #[tauri::command]
-async fn release(state: tauri::State<'_, Service>) -> Result<(), String> {
-    state.lock().await.take();
+async fn clear_context(state: tauri::State<'_, Service>) -> Result<(), String> {
+    let mut guard = state.lock().await;
+    if let Some(s) = guard.as_mut() {
+        if s.bind_scope("").await.is_err() {
+            guard.take();
+        }
+    }
     Ok(())
 }
 fn excel(path: &Path, content: &str) -> Result<()> {
@@ -528,7 +562,7 @@ pub fn run() {
             model_status,
             analyze,
             performance,
-            release,
+            clear_context,
             export,
             crate::install::model_progress,
             crate::install::test_source,

@@ -20,3 +20,4 @@ fn main() {
     }
 }
 mod install;
+mod memory;

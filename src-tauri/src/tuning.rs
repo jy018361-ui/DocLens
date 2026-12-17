@@ -58,9 +58,44 @@ fn limit(mask: Option<usize>) -> usize {
         .unwrap_or(usize::MAX)
         .min(capacity())
 }
+#[derive(Default, Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Window {
+    #[default]
+    #[serde(rename = "64K")]
+    K64,
+    #[serde(rename = "128K")]
+    K128,
+    #[serde(rename = "256K")]
+    K256,
+}
+impl Window {
+    pub fn size(self) -> usize {
+        match self {
+            Self::K64 => 65536,
+            Self::K128 => 131072,
+            Self::K256 => 262144,
+        }
+    }
+    pub fn kv_type(self, quantize: bool) -> &'static str {
+        if quantize { "q8_0" } else { "f16" }
+    }
+}
+
+#[derive(Default, Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Residency {
+    #[default]
+    Smart,
+    Always,
+    Timed,
+}
+
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
+    pub window: Window,
+    pub residency: Residency,
+    pub q8: bool,
     pub skip_warmup: bool,
     pub stream: bool,
     pub ngram: bool,
@@ -69,6 +104,9 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            window: Window::default(),
+            residency: Residency::default(),
+            q8: false,
             skip_warmup: true,
             stream: true,
             ngram: false,
@@ -412,6 +450,24 @@ mod tests {
     fn independent_cpu_profiles() {
         let old: Options =
             serde_json::from_str(r#"{"stream":false,"performance":true,"ngram":true}"#).unwrap();
+        assert!(old.window == Window::K64 && old.residency == Residency::Smart && !old.q8);
+        for (w, n) in [
+            (Window::K64, 65536),
+            (Window::K128, 131072),
+            (Window::K256, 262144),
+        ] {
+            let opt = Options {
+                window: w,
+                q8: true,
+                residency: Residency::Timed,
+                ..old
+            };
+            let saved: Options =
+                serde_json::from_str(&serde_json::to_string(&opt).unwrap()).unwrap();
+            assert_eq!(saved.window.size(), n);
+            assert!(saved.q8 && saved.residency == Residency::Timed);
+        }
+        assert!(serde_json::from_str::<Window>(r#""1M""#).is_err());
         assert!(old.skip_warmup && old.performance && old.ngram && !old.stream);
         assert_ne!(slot(Some(3)), slot(None));
         assert!(choices(limit(Some(3))).iter().all(|n| *n <= 2));
