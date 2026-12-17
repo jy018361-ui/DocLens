@@ -72,18 +72,109 @@ fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
     ensure!(buf.len() as u64 <= limit, "文件超出预期大小");
     Ok(buf)
 }
+const GITHUB: &str = "github";
+const REPO: &str = "https://github.com/jy018361-ui/DocLens/releases";
 fn current_source(dir: &Path) -> String {
-    fs::read_to_string(dir.join("updates.path"))
-        .unwrap_or_default()
-        .trim_start_matches('\u{feff}')
-        .trim()
-        .to_owned()
+    match fs::read_to_string(dir.join("updates.path")) {
+        Ok(v) => v.trim_start_matches('\u{feff}').trim().to_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => GITHUB.to_owned(),
+        Err(_) => String::new(),
+    }
 }
-async fn fetch(source: &str, release: Option<&Release>) -> Result<Vec<u8>> {
+fn trusted(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(
+            url.host_str(),
+            Some(
+                "github.com"
+                    | "release-assets.githubusercontent.com"
+                    | "objects.githubusercontent.com"
+            )
+        )
+}
+fn endpoint(release: Option<&Release>) -> String {
+    match release {
+        None => format!("{REPO}/latest/download/latest.json"),
+        Some(v) => format!("{REPO}/download/v{}/{}", v.version, v.file()),
+    }
+}
+async fn github(
+    release: Option<&Release>,
+    limit: u64,
+    app: Option<&tauri::AppHandle>,
+) -> Result<Vec<u8>> {
+    use std::time::Duration;
+    use tauri::Emitter;
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("DocLens/", env!("CARGO_PKG_VERSION")))
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(if release.is_some() {
+            900
+        } else {
+            30
+        }))
+        .read_timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::custom(|r| {
+            if r.previous().len() < 5 && trusted(r.url()) {
+                r.follow()
+            } else {
+                r.stop()
+            }
+        }))
+        .build()?;
+    let mut resp = client
+        .get(endpoint(release))
+        .header("Cache-Control", "no-cache")
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("无法连接 GitHub Releases，请检查网络或改用离线更新目录"))?;
+    ensure!(
+        resp.status() == reqwest::StatusCode::OK,
+        "GitHub 更新请求失败（HTTP {}），请检查网络或改用离线更新目录",
+        resp.status().as_u16()
+    );
+    ensure!(
+        resp.content_length().is_none_or(|len| len <= limit),
+        "下载内容超出更新清单限制"
+    );
+    let mut buf = Vec::new();
+    let mut next = 0;
+    while let Some(bytes) = resp
+        .chunk()
+        .await
+        .map_err(|_| anyhow::anyhow!("更新下载中断，请重新检查"))?
+    {
+        ensure!(
+            bytes.len() <= limit as usize - buf.len(),
+            "下载内容超出更新清单限制"
+        );
+        buf.extend_from_slice(&bytes);
+        if let Some(app) = app
+            && release.is_some()
+            && (buf.len() >= next || buf.len() == limit as usize)
+        {
+            let _ = app.emit_to("main", "update-bytes", (buf.len(), limit));
+            next = buf.len() + 512 * 1024;
+        }
+    }
+    Ok(buf)
+}
+async fn fetch(
+    source: &str,
+    release: Option<&Release>,
+    app: Option<&tauri::AppHandle>,
+) -> Result<Vec<u8>> {
     let (file, limit) = match release {
         Some(v) => (v.file(), v.size),
         None => ("latest.json".to_string(), 16384),
     };
+    if source == GITHUB {
+        return github(release, limit, app).await;
+    }
     let path = Path::new(source).join(file);
     ensure!(path.is_absolute(), "请先选择更新目录");
     tokio::time::timeout(
@@ -144,6 +235,11 @@ pub async fn software_update(app: tauri::AppHandle, action: String) -> Result<St
         let mut ready = false;
         let mut check = false;
         match action.as_str() {
+            "github" => {
+                fs::write(dir.join("updates.path"), GITHUB)?;
+                source = GITHUB.to_owned();
+                check = true;
+            }
             "folder" => {
                 if let Some(p) = app.dialog().file().blocking_pick_folder() {
                     source = p.into_path()?.to_string_lossy().to_string();
@@ -179,10 +275,10 @@ pub async fn software_update(app: tauri::AppHandle, action: String) -> Result<St
                 message = format!("v{} 已就绪，退出后再次启动即可安装", m.version);
             }
         } else if check && !source.is_empty() {
-            let raw = fetch(&source, None).await?;
+            let raw = fetch(&source, None, Some(&app)).await?;
             let m = parse(&raw)?;
             if m.newer(CURRENT)? {
-                let bytes = fetch(&source, Some(&m)).await?;
+                let bytes = fetch(&source, Some(&m), Some(&app)).await?;
                 let base = dir.clone();
                 let rel = m.clone();
                 tauri::async_runtime::spawn_blocking(move || prepare(&base, &rel, &bytes))
@@ -369,6 +465,46 @@ mod tests {
         assert!(dir.join("models/dummy.gguf").is_file() && dir.join("data/keep.txt").is_file());
         rollback(&dir, &work, &files)?;
         discard_pending(&dir);
+        Ok(())
+    }
+    #[test]
+    fn release_locations_and_existing_settings() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        assert_eq!(current_source(dir), "github");
+        fs::write(dir.join("updates.path"), "")?;
+        assert!(current_source(dir).is_empty());
+        fs::write(dir.join("updates.path"), "\u{feff}D:\\updates\n")?;
+        assert_eq!(current_source(dir), "D:\\updates");
+        assert_eq!(
+            endpoint(None),
+            "https://github.com/jy018361-ui/DocLens/releases/latest/download/latest.json"
+        );
+        for bad in [
+            "http://github.com/a",
+            "https://github.com.example.net/",
+            "https://someone@github.com/",
+            "https://127.0.0.1/",
+            "https://github.com:8443/",
+        ] {
+            assert!(!trusted(&reqwest::Url::parse(bad)?))
+        }
+        assert!(trusted(&reqwest::Url::parse(
+            "https://release-assets.githubusercontent.com/a"
+        )?));
+        Ok(())
+    }
+    #[tokio::test]
+    #[ignore = "真实 GitHub 下载，单独运行"]
+    async fn live_github_release() -> Result<()> {
+        let raw = fetch(GITHUB, None, None).await?;
+        let m = parse(&raw)?;
+        let body = fetch(GITHUB, Some(&m), None).await?;
+        m.validate(&body)?;
+        println!(
+            "Verified public GitHub release {} ({} bytes)",
+            m.version, m.size
+        );
         Ok(())
     }
     #[test]

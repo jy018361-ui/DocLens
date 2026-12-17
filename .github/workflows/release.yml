@@ -70,3 +70,39 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 2
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag' && github.event_name == 'push'
+    permissions:
+      contents: write
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-x64
+          path: 发布
+      - name: Sign update package
+        env:
+          DOCLENS_CI_P256: ${{ secrets.DOCLENS_CI_P256 }}
+        run: ./packaging/sign-update.ps1 -CIKey
+      - name: Verify production signature, installation and rollback
+        run: |
+          $trial=Join-Path $env:RUNNER_TEMP 'update-test'
+          New-Item -ItemType Directory -Path $trial,"$trial/models","$trial/data" | Out-Null
+          New-Item -ItemType File -Path "$trial/test-only.marker","$trial/models/dummy.gguf","$trial/data/keep.txt" | Out-Null
+          Copy-Item -LiteralPath '发布/update-check.exe' -Destination "$trial/DocLens.exe"
+          $env:DOCLENS_TEST_FEED=(Resolve-Path -LiteralPath 发布).Path
+          & "$trial/DocLens.exe" release_update_smoke --ignored --nocapture | Out-Host
+          if($LASTEXITCODE){throw 'Signature or rollback failure'}
+      - name: Upload draft, compare SHA-256 and publish stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./packaging/publish.ps1

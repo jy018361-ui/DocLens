@@ -33,7 +33,7 @@ if($LASTEXITCODE){throw '本地推理引擎加载失败'}
 if($LASTEXITCODE){throw '本机测速引擎加载失败'}
 # 从刚解压的 assets 目录加载动态库与模型，样例仅在临时验收目录中加入。
 Copy-Item -LiteralPath assets/sample.png,assets/sample.pdf -Destination "$root/assets"
-$testFlags=@('--test-threads=1','--skip','live_ms_ranges','--skip','live_gitcode_ranges','--skip','release_update_smoke')
+$testFlags=@('--test-threads=1','--skip','live_github_release','--skip','live_ms_ranges','--skip','live_gitcode_ranges','--skip','release_update_smoke')
 if(Test-Path assets/fixtures/bundle.zip){
  Copy-Item -LiteralPath assets/fixtures -Destination "$root/assets" -Recurse
  $testFlags+='--include-ignored'

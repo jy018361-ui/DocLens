@@ -6,6 +6,7 @@ if($env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_REPOSITORY -ne 'jy018361-ui/Do
 $deps=(New-Item -ItemType Directory -Path 'packaging/deps').FullName
 $base='DocLens-0.4.0-Windows-x64-Setup.exe'
 gh release download v0.4.0 --repo $env:GITHUB_REPOSITORY --pattern $base --dir $deps
+Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
 if($LASTEXITCODE -or (Get-FileHash -LiteralPath "$deps/$base").Hash -ne 'adaf2f228f761e9c52473b3f2588aea89c3d0d2290ae0c4396d543c4f8ef4cd8'){throw '基础运行库校验失败'}
 $dist=Join-Path $deps 'runtime'
 $p=Start-Process -FilePath "$deps/$base" -ArgumentList "/S /EXTRACTONLY /D=$dist" -WindowStyle Hidden -PassThru -Wait

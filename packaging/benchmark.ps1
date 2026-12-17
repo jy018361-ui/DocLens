@@ -1,6 +1,6 @@
 #requires -Version 7
 # Run only against fresh extractions. Never modifies an installed application.
-param([string]$From='0.3.3')
+param([string]$From='0.4.0',[string]$Feed='发布')
 $ErrorActionPreference='Stop'
 Set-Location -LiteralPath "$PSScriptRoot/.."
 $version=(Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
@@ -47,8 +47,8 @@ if($From){
  New-Item -ItemType Directory -Path "$old/.doclens-update","$old/data","$old/models" | Out-Null
  Set-Content -LiteralPath "$old/data/keep.txt" -Value 'history' -NoNewline
  Set-Content -LiteralPath "$old/models/keep.txt" -Value 'local-model' -NoNewline
- Copy-Item -LiteralPath 发布/latest.json -Destination "$old/.doclens-update/latest.json"
- Copy-Item -LiteralPath "发布/DocLens-$version-Windows-x64-Portable.zip" -Destination "$old/.doclens-update/payload.zip"
+ Copy-Item -LiteralPath "$Feed/latest.json" -Destination "$old/.doclens-update/latest.json"
+ Copy-Item -LiteralPath "$Feed/DocLens-$version-Windows-x64-Portable.zip" -Destination "$old/.doclens-update/payload.zip"
  Measure-DocLensTestLaunch $old "签名更新 $From 到 $version"
  foreach($f in 'DocLens.exe','assets/duckdb.exe'){
   if((Get-FileHash -LiteralPath "$old/$f").Hash -ne (Get-FileHash -LiteralPath "$root/$f").Hash){throw "升级文件不一致 $f"}

@@ -24,8 +24,8 @@ w.__TAURI_INTERNALS__={
       case "plugin:event|listen":listeners[p.event]=callbacks[p.handler];return p.handler;
       case "software_update":{
         updates.push(p.action);
-        const ready=p.action==="check";
-        return {version:"0.3.0",ready,source:p.action==="startup"?"":"D:/shared",message:ready?"更新已就绪":"已是最新版本"}
+        const ready=p.action==="check"&&updates.includes("github");
+        return {version:"0.4.1",ready,source:p.action==="off"?"":p.action==="folder"?"D:/shared":"github",message:ready?"更新已就绪":"已是最新版本"}
       }
       case "startup_times":return {version:"0.4.0",stages:[["进程入口",0],["可交互",300]]};
       case "results":return p.source?{rows:[["表1 · 第 5 行","001",1,1,2,0]],count:1}:{rows:[[1,["001","20"]]],count:41};
@@ -79,15 +79,17 @@ async function test(){
   w.eval(fs.readFileSync("dist/assets/"+file,"utf8"));
   await wait(180);
   await click('button[title="检查更新"]');
-  assert(q(".dialog").textContent.includes("首次使用"));
+  assert(q(".dialog").textContent.includes("GitHub Releases"));
+  await click('[data-testid="offline-update"]');
+  assert(q(".dialog").textContent.includes("D:/shared"));
   await click(".dialog .primary");
   assert(q(".dialog").textContent.includes("已是最新版本"));
   await click(".dialog .close");
   await click('button[title="检查更新"]');
   assert(q(".dialog .primary").textContent.includes("重启并安装"));
-  assert.deepEqual(updates,["startup","folder","check"]);
+  assert.deepEqual(updates,["startup","check","folder","github","check"]);
   await click(".dialog .close");
-  console.log("PASS: update button, first folder setup, version check and restart offer");
+  console.log("PASS: GitHub default, manual check, offline fallback, source switch and restart offer");
   await click(".engine");
   assert.equal(q("#model-source").value,"gitcode");
   assert(q('fieldset [aria-pressed="true"]').textContent.includes("4 路"));

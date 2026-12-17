@@ -1,7 +1,8 @@
 #requires -Version 7
-param([switch]$Initialize,[switch]$CIKey)
+param([switch]$Initialize,[switch]$CIKey,[string]$OutputDirectory)
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
+if(!$OutputDirectory){$OutputDirectory=Join-Path $root '发布'}
 $vault=Join-Path $env:LOCALAPPDATA 'DocLens-Release'
 $key=Join-Path $vault 'signing-p256.dpapi'
 $pub=Join-Path $root 'src-tauri/update.pub'
@@ -30,12 +31,12 @@ try {
  if([IO.File]::ReadAllText($pub).Trim() -cne $public){throw '签名密钥与客户端公钥不匹配'}
  $v=(Get-Content -LiteralPath "$root/src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).version
  if($v -notmatch '^\d+\.\d+\.\d+$'){throw '仅签发稳定版本'}
- $zip=Get-Item -LiteralPath "$root/发布/DocLens-$v-Windows-x64-Portable.zip"
+ $zip=Get-Item -LiteralPath "$OutputDirectory/DocLens-$v-Windows-x64-Portable.zip"
  $sha=(Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
  $data=[Text.Encoding]::UTF8.GetBytes("DocLens/windows-x64/v$v/$($zip.Length)/$sha")
  $signature=$ec.SignData($data,[Security.Cryptography.HashAlgorithmName]::SHA256,[Security.Cryptography.DSASignatureFormat]::IeeeP1363FixedFieldConcatenation)
  $manifest=[ordered]@{version=$v;size=$zip.Length;sha256=$sha;signature=[Convert]::ToHexString($signature)}
- [IO.File]::WriteAllText("$root/发布/latest.json",($manifest|ConvertTo-Json -Compress))
+ [IO.File]::WriteAllText("$OutputDirectory/latest.json",($manifest|ConvertTo-Json -Compress))
  Write-Output "已签发 DocLens $v 更新清单"
 } finally {
  if($secret){[Array]::Clear($secret,0,$secret.Length)}
