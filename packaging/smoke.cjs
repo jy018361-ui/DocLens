@@ -10,7 +10,8 @@ const click = async s=>{assert(q(s)&&!q(s).disabled,s);q(s).click();await wait()
 let delivered, auditMode=false;
 let installed=false, deny=false, clipboard="",tuned=false,batched=false;
 Object.defineProperty(w.navigator,"clipboard",{value:{writeText:async t=>{clipboard=t}}});
-const opts={stream:true,ngram:false,performance:false};
+let loaded=false;
+const opts={skip_warmup:true,stream:true,ngram:false,performance:false};
 let finishPreview,fast=4;
 const probes=[], installs=[],updates=[];
 const calls=[], chats=new Map(), listeners={}, callbacks=[], controls=[];
@@ -25,7 +26,7 @@ w.__TAURI_INTERNALS__={
       case "software_update":{
         updates.push(p.action);
         const ready=p.action==="check"&&updates.includes("github");
-        return {version:"0.4.1",ready,source:p.action==="off"?"":p.action==="folder"?"D:/shared":"github",message:ready?"更新已就绪":"已是最新版本"}
+        return {version:"0.4.2",ready,source:p.action==="off"?"":p.action==="folder"?"D:/shared":"github",message:ready?"更新已就绪":"已是最新版本"}
       }
       case "startup_times":return {version:"0.4.0",stages:[["进程入口",0],["可交互",300]]};
       case "results":return p.source?{rows:[["表1 · 第 5 行","001",1,1,2,0]],count:1}:{rows:[[1,["001","20"]]],count:41};
@@ -38,7 +39,9 @@ w.__TAURI_INTERNALS__={
         if(p.action==="batch"){batched=true;await wait(70)}
         if(p.action==="cores")opts.performance=!opts.performance;
         if(p.action==="stream"||p.action==="ngram")opts[p.action]=!opts[p.action];
-        return {loaded:false,options:{...opts},fast_threads:fast,profile:{warm:true,generation:4,prompt:tuned?8:4,ubatch:batched?256:512,batches:batched?[{size:512,prompt:40},{size:256,prompt:45},{size:128,prompt:37}]:[],scores:tuned?[{threads:4,generation:25,prompt:36},{threads:8,generation:23,prompt:41}]:[]}};
+        if(p.action==="warmup")opts.skip_warmup=!opts.skip_warmup;
+        if(p.action==="preload"){assert(p.session);loaded=true}
+        return {loaded,preload_s:3.1,options:{...opts},fast_threads:fast,profile:{warm:true,generation:4,prompt:tuned?8:4,ubatch:batched?256:512,batches:batched?[{size:512,prompt:40},{size:256,prompt:45},{size:128,prompt:37}]:[],scores:tuned?[{threads:4,generation:25,prompt:36},{threads:8,generation:23,prompt:41}]:[]}};
       case "model_progress":return [16777216,20542732576,false,false,null];
       case "test_source":probes.push(p.source); if(deny) throw "测试文件头部 · 下载入口 www.modelscope.cn · HTTP 403。请求被拒。"; if(p.source==="huggingface") throw "无法连接"; return;
       case "install_model":installs.push(p);installed=true;return;
@@ -127,6 +130,10 @@ async function test(){
   assert.equal(installs[0].local,false);
   assert(q(".dialog").textContent.includes("已就绪"));
   assert(q('[data-testid="stream"]').checked && !q('[data-testid="ngram"]').checked);
+  assert(q('[data-testid="warmup"]').checked);
+  await click('[data-testid="warmup"]');
+  assert(!q('[data-testid="warmup"]').checked);
+  await click('[data-testid="warmup"]');
   await click('[data-testid="stream"]');
   assert(!q('[data-testid="stream"]').checked);
   await click('[data-testid="stream"]');
@@ -144,14 +151,16 @@ async function test(){
   await wait(160);
   assert(batched&&q(".dialog").textContent.includes("256（当前）"));
   assert(q(".dialog").textContent.includes("45.0"));
-  await click(".dialog .close");
+  await click('[data-testid="preload"]');
+  await wait(80);
+  assert(loaded && !q(".dialog") && w.document.body.textContent.includes("3.1 秒"));
   console.log("PASS: default GitCode / 4 lanes, AtomGit, explicit testing, source change, error recovery, resume, install");
   await click(".drop");
   assert(q(".progress").textContent.includes("第 2 页"));
   assert.equal(q("progress").value,1);
   await click(".progress button");
   await click(".progress button");
-  assert.deepEqual(controls,[0,0,0,1,0]); // thread test, batch test, parse, pause, resume
+  assert.deepEqual(controls,[0,0,0,0,1,0]); // thread test, batch test, preload, parse, pause, resume
   slow();slow=false;await wait(100);
   await click(".doc button");
   assert(q(".source").textContent.includes("合同.png"));

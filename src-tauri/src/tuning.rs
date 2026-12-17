@@ -61,6 +61,7 @@ fn limit(mask: Option<usize>) -> usize {
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
+    pub skip_warmup: bool,
     pub stream: bool,
     pub ngram: bool,
     pub performance: bool,
@@ -68,6 +69,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            skip_warmup: true,
             stream: true,
             ngram: false,
             performance: false,
@@ -408,6 +410,9 @@ mod tests {
     use super::*;
     #[test]
     fn independent_cpu_profiles() {
+        let old: Options =
+            serde_json::from_str(r#"{"stream":false,"performance":true,"ngram":true}"#).unwrap();
+        assert!(old.skip_warmup && old.performance && old.ngram && !old.stream);
         assert_ne!(slot(Some(3)), slot(None));
         assert!(choices(limit(Some(3))).iter().all(|n| *n <= 2));
         let opt = Options {

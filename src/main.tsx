@@ -560,12 +560,17 @@ function App() {
   useEffect(() => {
     if (!draft || follow.current) end.current?.scrollIntoView({ block: "end" });
   }, [chat.turns, chat.id, draft]);
-  async function tune(mode: "tune" | "batch") {
-    if (!begin("测速")) throw Error("请先完成当前任务");
+  async function tune(mode: "tune" | "batch" | "preload") {
+    const preload = mode === "preload";
+    if (!begin(preload ? "提前加载" : "测速")) throw Error("请先完成当前任务");
     open("");
     try {
       await invoke("control", { action: 0 });
-      const result = await invoke<Perf>("performance", { action: mode });
+      const result = await invoke<Perf>("performance", { action: mode, session: chat.id });
+      if (preload) {
+        show(result.preload_s ? `模型已就绪，提前加载用时 ${result.preload_s.toFixed(1)} 秒` : "模型已就绪");
+        return result;
+      }
       show(
         mode === "batch"
           ? `长文测速完成，当前读入批量为 ${result.profile.ubatch}`
@@ -1106,7 +1111,7 @@ function App() {
                       {prog.current} / {prog.total}
                     </small>
                   )}
-                  {busy !== "测速" && (
+                  {busy !== "测速" && busy !== "提前加载" && (
                     <button
                       onClick={async () => {
                         await invoke("control", { action: paused ? 0 : 1 });
@@ -1251,7 +1256,7 @@ function App() {
                 <p>Qwen3.6-35B-A3B · Q4_K_M</p>
                 {model ? (
                   <>
-                    <p>本地模型已就绪，提问时自动加载。</p>
+                    <p>模型文件已就绪。可在提问前提前加载，等待期间可编辑问题。</p>
                     <Speed busy={!!busy} tune={tune} />
                   </>
                 ) : (

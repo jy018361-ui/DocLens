@@ -3,8 +3,9 @@ import { invoke } from "@tauri-apps/api/core";
 type Score = { threads: number; prompt: number; generation: number };
 export type Perf = {
   loaded: boolean;
+  preload_s?: number | null;
   fast_threads: number;
-  options: { stream: boolean; ngram: boolean; performance: boolean };
+  options: { skip_warmup: boolean; stream: boolean; ngram: boolean; performance: boolean };
   profile: {
     warm: boolean;
     prompt: number;
@@ -16,6 +17,9 @@ export type Perf = {
 };
 export type Stats = {
   elapsed: number;
+  compact?: boolean;
+  source_chars?: number;
+  skip_warmup?: boolean;
   first_s?: number;
   stream?: boolean;
   performance?: boolean;
@@ -65,6 +69,12 @@ export function Times({ stats: s }: { stats: Stats }) {
           {s.fallback ? "启动失败，已回退普通解码" : s.ngram ? "已请求 N-gram 推测解码" : "普通解码"}
         </div>
       )}
+      {s.compact !== undefined && (
+        <div>
+          {s.compact ? "短文直读 · 发送完整原文，省去工具说明" : "工具模式"} · 原文 {s.source_chars} 字符
+          {!s.warm && s.skip_warmup !== undefined && (s.skip_warmup ? " · 已跳过启动预热" : " · 启动时预热")}
+        </div>
+      )}
       {s.segments !== undefined && (
         <div>
           资料 {s.segments} 段 · 中间摘要 {s.summaries} 份，其中复用 {s.reused} 份
@@ -89,7 +99,7 @@ export function Times({ stats: s }: { stats: Stats }) {
             </div>
           )}
           <div>
-            引擎统计含分段摘要和工具调用。总用时从点击发送算起，含模型加载、读入与汇总。
+            读入量含提示词、原文、历史和可能的工具调用。整轮从发送算起，提前加载的时间另计。
           </div>
         </div>
       ) : (
@@ -103,7 +113,7 @@ export function Speed({
   tune,
 }: {
   busy: boolean;
-  tune: (mode: "tune" | "batch") => Promise<Perf>;
+  tune: (mode: "tune" | "batch" | "preload") => Promise<Perf>;
 }) {
   const [info, set] = useState<Perf>(),
     [error, warn] = useState(""),
@@ -113,7 +123,7 @@ export function Speed({
     warn("");
     try {
       set(
-        a === "tune" || a === "batch"
+        a === "tune" || a === "batch" || a === "preload"
           ? await tune(a)
           : await invoke<Perf>("performance", { action: a }),
       );
@@ -139,9 +149,16 @@ export function Speed({
           </div>
         )}
       </div>
+      {p?.warm && !info?.loaded && (
+        <button className="mt-3" disabled={blocked} data-testid="preload" onClick={() => run("preload")}>
+          提前加载模型
+        </button>
+      )}
       {info && (
         <fieldset className="mt-3 space-y-2 text-sm">
           {([
+            ["warmup", "跳过启动预热", info.options.skip_warmup,
+              "省去启动时的空跑，首次读入可能变慢。切换会释放当前模型，请比较首段文字和整轮耗时。"],
             ["stream", "流式输出", info.options.stream, "边生成边预览，完成后可复制和导出。"],
             ["ngram", "N-gram 推测解码（实验）", info.options.ngram,
               "适合原文摘录。重复少时可能变慢，无需额外模型。"],
@@ -245,7 +262,7 @@ export function Speed({
             disabled={blocked}
             onChange={() => run("toggle")}
           />
-          同一会话保留模型 3 分钟，加快追问
+          同一会话空闲时保留模型最多 10 分钟，可用内存不足 2 GiB 时提前释放
         </label>
       )}
 

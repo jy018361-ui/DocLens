@@ -1,9 +1,9 @@
-DocLens 0.4.1 | 公司内网部署说明 | Windows x64
+DocLens 0.4.2 | 公司内网部署说明 | Windows x64
 
 请 IT 协助确认是否允许下载以下公开模型，优先使用公司批准的内网共享目录分发。DocLens 在本地完成 OCR 和推理，下载模型时不上传业务文档。
 
 本地计算
-0.4.1 随包提供 assets/duckdb.exe。请在试点电脑确认公司防护策略允许 DocLens 启动此进程及写入本机临时目录。计算无需联网或外部扩展。建议预留至少 4 GB 计算空间，另计文档、缓存、导出文件和模型所需空间。请勿将个人会话、资料或未加密的缓存目录放入发布包。
+0.4.2 随包提供 assets/duckdb.exe。请在试点电脑确认公司防护策略允许 DocLens 启动此进程及写入本机临时目录。计算无需联网或外部扩展。建议预留至少 4 GB 计算空间，另计文档、缓存、导出文件和模型所需空间。请勿将个人会话、资料或未加密的缓存目录放入发布包。
 
 软件更新
 0.4.1 起默认从 GitHub Releases 获取正式版，无需公司公网服务器或 GitHub 账号。客户端通过 HTTPS 443 访问 github.com、release-assets.githubusercontent.com 和 objects.githubusercontent.com。文档和提示词不会上传。

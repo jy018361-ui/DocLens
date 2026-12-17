@@ -98,6 +98,7 @@ async fn performance(
     app: tauri::AppHandle,
     state: tauri::State<'_, Service>,
     action: String,
+    session: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let result = async {
         let mut guard = state
@@ -107,7 +108,23 @@ async fn performance(
         let mut options = Options::read(available);
         let mask = options.mask(available);
         let mut p = tuning::load(mask);
-        if action == "tune" || action == "batch" {
+        let mut preload_s = None;
+        if action == "preload" {
+            anyhow::ensure!(p.warm, "请先启用同一会话保留模型");
+            let id = session
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .context("请选择会话")?;
+            let (_, seconds) = tokio::select! {
+                r=ensure_loaded(&mut guard,&app,&p,options,mask,id)=>r,
+                _=crate::work::interrupt()=>Err(anyhow::anyhow!("已停止提前加载"))
+            }?;
+            preload_s = Some(seconds);
+            keep(&app, guard.as_mut().unwrap());
+        } else if action == "warmup" {
+            guard.take();
+            options.skip_warmup = !options.skip_warmup;
+        } else if action == "tune" || action == "batch" {
             guard.take();
             let long = action == "batch";
             p = tauri::async_runtime::spawn_blocking(move || tuning::benchmark(app, p, long, mask))
@@ -150,11 +167,14 @@ async fn performance(
         ) {
             tuning::save(&p, options.mask(available))?
         }
-        if matches!(action.as_str(), "reset" | "stream" | "ngram" | "cores") {
+        if matches!(
+            action.as_str(),
+            "reset" | "stream" | "ngram" | "cores" | "warmup"
+        ) {
             options.save()?;
         }
         Ok::<_, anyhow::Error>(serde_json::json!({
-            "profile": p,
+            "profile": p, "preload_s": preload_s,
             "loaded": guard.is_some(),
             "options": options,
             "fast_threads": available.map(usize::count_ones).unwrap_or(0)
@@ -164,13 +184,76 @@ async fn performance(
     result.map_err(|e| format!("{e:#}"))
 }
 
-fn schedule_release(app: tauri::AppHandle, last_used: std::time::Instant) {
+async fn ensure_loaded(
+    guard: &mut Option<Server>,
+    app: &tauri::AppHandle,
+    profile: &tuning::Profile,
+    options: Options,
+    mask: Option<usize>,
+    session: &str,
+) -> Result<(bool, f64)> {
+    let warm = profile.warm
+        && guard
+            .as_mut()
+            .is_some_and(|s| s.mask == mask && s.reusable(session));
+    let start = std::time::Instant::now();
+    if !warm {
+        guard.take();
+        crate::work::progress(Some(app), "加载 Qwen", 0, 0, "本机 CPU 推理");
+        let initial = Server::start(
+            &root(),
+            profile,
+            session.to_owned(),
+            options.ngram,
+            options.skip_warmup,
+            mask,
+        )
+        .await;
+        *guard = Some(match initial {
+            Ok(s) => s,
+            Err(_) if options.ngram => {
+                crate::work::gate().await?;
+                crate::work::progress(Some(app), "重试加载", 0, 0, "尝试关闭推测解码");
+                Server::start(
+                    &root(),
+                    profile,
+                    session.to_owned(),
+                    false,
+                    options.skip_warmup,
+                    mask,
+                )
+                .await?
+            }
+            Err(e) => return Err(e),
+        });
+    } else {
+        crate::work::progress(Some(app), "复用本地模型", 0, 0, "准备资料");
+    }
+    let load_s = if warm {
+        0.0
+    } else {
+        start.elapsed().as_secs_f64()
+    };
+
+    Ok((warm, load_s))
+}
+
+fn keep(app: &tauri::AppHandle, server: &mut Server) {
+    let app = app.clone();
+    let last_used = std::time::Instant::now();
+    server.last_used = last_used;
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(180)).await;
-        let state = app.state::<Service>();
-        let mut guard = state.lock().await;
-        if guard.as_ref().is_some_and(|s| s.last_used == last_used) {
-            guard.take();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            let state = app.state::<Service>();
+            let mut guard = state.lock().await;
+            if !guard.as_ref().is_some_and(|s| s.last_used == last_used) {
+                break;
+            }
+            if crate::agent::release_idle(last_used.elapsed(), crate::engine::free_mb()) {
+                guard.take();
+                break;
+            }
         }
     });
 }
@@ -256,33 +339,8 @@ async fn analyze(
                 return job.finish(&app, &docs, p);
             }
         }
-        let warm = profile.warm
-            && guard
-                .as_mut()
-                .is_some_and(|s| s.mask == mask && s.reusable(&session));
-        let start = std::time::Instant::now();
-        if !warm {
-            guard.take();
-            crate::work::progress(Some(&app), "加载 Qwen", 0, 0, "本机 CPU 推理");
-            let initial =
-                Server::start(&root(), &profile, session.clone(), options.ngram, mask).await;
-            *guard = Some(match initial {
-                Ok(s) => s,
-                Err(_) if options.ngram => {
-                    crate::work::gate().await?;
-                    crate::work::progress(Some(&app), "重试加载", 0, 0, "尝试关闭推测解码");
-                    Server::start(&root(), &profile, session, false, mask).await?
-                }
-                Err(e) => return Err(e),
-            });
-        } else {
-            crate::work::progress(Some(&app), "复用本地模型", 0, 0, "准备资料");
-        }
-        let load_s = if warm {
-            0.0
-        } else {
-            start.elapsed().as_secs_f64()
-        };
+        let (warm, load_s) =
+            ensure_loaded(&mut guard, &app, &profile, options, mask, &session).await?;
         if let Some(job) = job {
             let plan = tokio::time::timeout(
                 std::time::Duration::from_secs(1800),
@@ -310,6 +368,8 @@ async fn analyze(
             answer,
             evidence,
             segments,
+            compact,
+            source_chars,
             summaries,
             reused,
         } = server
@@ -331,7 +391,7 @@ async fn analyze(
         Ok::<_, anyhow::Error>(serde_json::json!({
             "answer": answer,"evidence":evidence,
             "stats": {
-                "stream": options.stream,
+                "stream": options.stream, "compact": compact, "source_chars": source_chars, "skip_warmup": options.skip_warmup,
                 "ngram": server.ngram,
                 "fallback": options.ngram && !server.ngram,
                 "performance": server.mask.is_some(),
@@ -345,9 +405,7 @@ async fn analyze(
     let answer =
         tokio::select! {r=result=>r,_=crate::work::interrupt()=>Err(anyhow::anyhow!("已取消分析"))};
     if answer.is_ok() && profile.warm && guard.is_some() {
-        let now = std::time::Instant::now();
-        guard.as_mut().unwrap().last_used = now;
-        schedule_release(app.clone(), now);
+        keep(&app, guard.as_mut().unwrap());
     } else {
         guard.take();
     }

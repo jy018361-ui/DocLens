@@ -41,7 +41,7 @@ export function Installer({ refresh }: { refresh: () => void }) {
     if (!local && reason.includes("HTTP ") && reason.includes(" · ")) {
       report(
         [
-          "DocLens 0.4.1",
+          "DocLens 0.4.2",
           new Date().toISOString(),
           sources[source],
           reason,
