@@ -8,6 +8,8 @@ export type Perf = {
     prompt: number;
     generation: number;
     scores: Score[];
+    ubatch: number;
+    batches: { size: number; prompt: number }[];
   };
 };
 export type Stats = {
@@ -17,6 +19,10 @@ export type Stats = {
   warm: boolean;
   threads: number;
   batch: number;
+  ubatch?: number;
+  segments?: number;
+  summaries?: number;
+  reused?: number;
   rates: null | {
     prompt_s: number;
     generation_s: number;
@@ -41,6 +47,12 @@ export function Times({ stats: s }: { stats: Stats }) {
       {s.output_tokens && (
         <div>
           最终回答 {s.output_tokens} token · 整轮速度按最终回答除以总用时计算
+        </div>
+      )}
+      {s.segments !== undefined && (
+        <div>
+          资料 {s.segments} 段 · 中间摘要 {s.summaries} 份，其中复用 {s.reused} 份
+          {s.ubatch && <> · 读入批量 {s.ubatch}</>}
         </div>
       )}
       {r ? (
@@ -68,7 +80,7 @@ export function Speed({
   tune,
 }: {
   busy: boolean;
-  tune: () => Promise<Perf>;
+  tune: (mode: "tune" | "batch") => Promise<Perf>;
 }) {
   const [info, set] = useState<Perf>(),
     [error, warn] = useState(""),
@@ -78,8 +90,8 @@ export function Speed({
     warn("");
     try {
       set(
-        a === "tune"
-          ? await tune()
+        a === "tune" || a === "batch"
+          ? await tune(a)
           : await invoke<Perf>("performance", { action: a }),
       );
     } catch (e) {
@@ -99,14 +111,13 @@ export function Speed({
         <b>本机 CPU 调优</b>
         {p && (
           <div>
-            读入 {p.prompt} 线程 · 生成 {p.generation} 线程 ·{" "}
+            读入 {p.prompt} 线程 · 生成 {p.generation} 线程 · 批量 {p.ubatch} ·{" "}
             {info?.loaded ? "模型已加载" : "按需加载"}
           </div>
         )}
       </div>
       <p className="text-sm">
-        使用已安装的模型和合成
-        token，比较不同线程数下的读入与生成速度，完成后自动应用。建议接通电源，关闭其他高负载程序。测速期间可停止。
+        建议接通电源，关闭高负载程序。先测线程，再按需测长文读入。使用本机模型和合成数据，测速期间可停止。
       </p>
       {p && p.scores.length > 0 && (
         <table className="w-full text-center text-sm mb-3">
@@ -140,6 +151,24 @@ export function Speed({
           </tbody>
         </table>
       )}
+      <p className="text-sm">
+        长文测速比较每批 512、256、128 个 token 的读入速度。比当前档快至少 5% 才切换。
+      </p>
+      {p && p.batches.length > 0 && (
+        <table className="w-full text-center text-sm mb-3">
+          <thead>
+            <tr><th>每批 token</th><th>长文读入 token/s</th></tr>
+          </thead>
+          <tbody>
+            {p.batches.map((s) => (
+              <tr key={s.size} className={s.size === p.ubatch ? "font-bold text-teal-700" : ""}>
+                <td>{s.size}{s.size === p.ubatch && "（当前）"}</td>
+                <td>{s.prompt.toFixed(1)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
       <div className="row flex-wrap">
         <button
           className="primary"
@@ -148,6 +177,9 @@ export function Speed({
           onClick={() => run("tune")}
         >
           {action === "tune" ? "测速中…" : "一键测速调优"}
+        </button>
+        <button disabled={blocked} data-testid="batch" onClick={() => run("batch")}>
+          {action === "batch" ? "测速中…" : "长文读入测速"}
         </button>
         <button disabled={blocked} onClick={() => run("reset")}>
           恢复默认

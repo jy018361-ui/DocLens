@@ -76,11 +76,13 @@ async fn performance(
             .try_lock()
             .map_err(|_| anyhow::anyhow!("当前正在推理或测速，请稍后再试"))?;
         let mut p = crate::tuning::load();
-        if action == "tune" {
+        if action == "tune" || action == "batch" {
             guard.take();
-            let warm = p.warm;
-            p = tauri::async_runtime::spawn_blocking(move || crate::tuning::benchmark(app, warm))
-                .await??;
+            let long = action == "batch";
+            p = tauri::async_runtime::spawn_blocking(move || {
+                crate::tuning::benchmark(app, p, long)
+            })
+            .await??;
         } else if action == "reset" {
             guard.take();
             p = crate::tuning::Profile::default();
@@ -94,7 +96,7 @@ async fn performance(
         } else {
             anyhow::ensure!(action == "status", "未知性能设置")
         }
-        if matches!(action.as_str(), "tune" | "reset" | "toggle") {
+        if matches!(action.as_str(), "tune" | "batch" | "reset" | "toggle") {
             crate::tuning::save(&p)?
         }
         Ok::<_, anyhow::Error>(serde_json::json!({"profile":p,"loaded":guard.is_some()}))
@@ -156,9 +158,14 @@ async fn analyze(
         } else {
             start.elapsed().as_secs_f64()
         };
-        let server = guard.as_ref().unwrap();
+        let server = guard.as_mut().unwrap();
         let before = server.counters().await;
-        let answer = server.run(&app, docs, &task, &past).await?;
+        let crate::agent::Analysis {
+            answer,
+            segments,
+            summaries,
+            reused,
+        } = server.run(&app, docs, &task, &past).await?;
         let output_tokens = server.output_tokens(&answer).await;
         let rates = if let Some(prev) = before {
             server.counters().await.and_then(|v| v.delta(prev))
@@ -166,7 +173,7 @@ async fn analyze(
             None
         };
         Ok::<_, anyhow::Error>(
-            serde_json::json!({"answer":answer,"stats":{"output_tokens":output_tokens,"load_s":load_s,"warm":warm,"rates":rates,"threads":profile.generation,"batch":profile.prompt}}),
+            serde_json::json!({"answer":answer,"stats":{"segments":segments,"summaries":summaries,"reused":reused,"ubatch":profile.ubatch,"output_tokens":output_tokens,"load_s":load_s,"warm":warm,"rates":rates,"threads":profile.generation,"batch":profile.prompt}}),
         )
     };
     let answer =

@@ -14,12 +14,25 @@ pub struct Score {
     prompt: f64,
     generation: f64,
 }
+const BATCHES: [usize; 3] = [512, 256, 128];
+fn default_batch() -> usize {
+    BATCHES[0]
+}
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct BatchScore {
+    size: usize,
+    prompt: f64,
+}
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Profile {
     pub generation: usize,
     pub prompt: usize,
     pub warm: bool,
     scores: Vec<Score>,
+    #[serde(default = "default_batch")]
+    pub ubatch: usize,
+    #[serde(default)]
+    batches: Vec<BatchScore>,
 }
 fn capacity() -> usize {
     std::thread::available_parallelism()
@@ -44,6 +57,8 @@ impl Default for Profile {
             prompt: capacity().min(4),
             warm: true,
             scores: vec![],
+            ubatch: default_batch(),
+            batches: vec![],
         }
     }
 }
@@ -53,9 +68,10 @@ pub fn load() -> Profile {
         .and_then(|c| work::get(&c, &slot()))
         .and_then(|s| serde_json::from_str::<Profile>(&s).ok())
         .filter(|p| {
-            [p.prompt, p.generation]
-                .iter()
-                .all(|n| (1..=capacity()).contains(n))
+            BATCHES.contains(&p.ubatch)
+                && [p.prompt, p.generation]
+                    .iter()
+                    .all(|n| (1..=capacity()).contains(n))
         })
         .unwrap_or_default()
 }
@@ -64,6 +80,7 @@ pub fn save(profile: &Profile) -> Result<()> {
 }
 #[derive(Deserialize)]
 struct Sample {
+    n_ubatch: usize,
     n_threads: usize,
     n_prompt: usize,
     n_gen: usize,
@@ -85,7 +102,8 @@ fn recommend(list: &[usize], samples: &[Sample], warm: bool) -> Result<Profile> 
             samples
                 .iter()
                 .find(|s| {
-                    s.n_threads == threads
+                    s.n_ubatch == default_batch()
+                        && s.n_threads == threads
                         && s.n_prompt == p
                         && s.n_gen == g
                         && s.avg_ts.is_finite()
@@ -106,22 +124,66 @@ fn recommend(list: &[usize], samples: &[Sample], warm: bool) -> Result<Profile> 
         prompt: best(&rows, |r| r.prompt),
         warm,
         scores: rows,
+        ..Profile::default()
     })
 }
-pub fn benchmark(app: tauri::AppHandle, warm: bool) -> Result<Profile> {
+fn select_batch(mut profile: Profile, samples: &[Sample]) -> Result<Profile> {
+    let mut rows = Vec::new();
+    for size in BATCHES {
+        let prompt = samples
+            .iter()
+            .find(|s| {
+                s.n_threads == profile.prompt
+                    && s.n_ubatch == size
+                    && s.n_prompt == 1024
+                    && s.n_gen == 0
+                    && s.avg_ts.is_finite()
+                    && s.avg_ts > 0.
+            })
+            .context("长文测速结果不完整，仍保留原设置")?
+            .avg_ts;
+        rows.push(BatchScore { size, prompt });
+    }
+    let current = rows
+        .iter()
+        .find(|row| row.size == profile.ubatch)
+        .context("无效的读入批量")?;
+    let best = rows
+        .iter()
+        .max_by(|a, b| a.prompt.total_cmp(&b.prompt))
+        .unwrap();
+    // Only switch on a clear improvement over this run's baseline.
+    if best.prompt >= 1.05 * current.prompt {
+        profile.ubatch = best.size;
+    }
+    profile.batches = rows;
+    Ok(profile)
+}
+pub fn benchmark(app: tauri::AppHandle, profile: Profile, long: bool) -> Result<Profile> {
     let dir = root();
     let model = dir.join("models").join(MODEL);
     ensure!(
         model.metadata().is_ok_and(|m| m.len() == 20542732576),
         "请先安装完整的指定 GGUF 模型"
     );
-    let list = choices(capacity());
+    let list = if long {
+        vec![profile.prompt]
+    } else {
+        choices(capacity())
+    };
+    let sizes = if long { &BATCHES[..] } else { &BATCHES[..1] };
+    let batches = sizes
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     let threads = list
         .iter()
         .map(usize::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let total = list.len() * 2;
+    let total = if long { sizes.len() } else { list.len() * 2 };
+    let (prompt, generation) = if long { ("1024", "0") } else { ("256", "64") };
     work::progress(
         Some(&app),
         "本机测速",
@@ -133,7 +195,21 @@ pub fn benchmark(app: tauri::AppHandle, warm: bool) -> Result<Profile> {
         .arg("-m")
         .arg(&model)
         .args([
-            "-ngl", "0", "-p", "256", "-n", "64", "-r", "2", "-t", &threads, "-o", "jsonl",
+            "--offline",
+            "-ngl",
+            "0",
+            "-p",
+            prompt,
+            "-n",
+            generation,
+            "-r",
+            "2",
+            "-t",
+            &threads,
+            "-ub",
+            &batches,
+            "-o",
+            "jsonl",
         ])
         .creation_flags(0x08000000)
         .stdin(Stdio::null())
@@ -152,7 +228,10 @@ pub fn benchmark(app: tauri::AppHandle, warm: bool) -> Result<Profile> {
                     "本机测速",
                     rows.len() + 1,
                     total,
-                    &format!("{} 线程 · {kind} {:.1} token/s", s.n_threads, s.avg_ts),
+                    &format!(
+                        "{} 线程 · 批量 {} · {kind} {:.1} token/s",
+                        s.n_threads, s.n_ubatch, s.avg_ts
+                    ),
                 );
                 rows.push(s)
             }
@@ -188,7 +267,16 @@ pub fn benchmark(app: tauri::AppHandle, warm: bool) -> Result<Profile> {
         "测速未完成，请检查内存和模型文件，原设置保留"
     );
     ensure!(!work::cancelled(), "已停止测速");
-    recommend(&list, &samples, warm)
+    if long {
+        select_batch(profile, &samples)
+    } else {
+        let mut next = recommend(&list, &samples, profile.warm)?;
+        if next.prompt == profile.prompt {
+            next.ubatch = profile.ubatch;
+            next.batches = profile.batches;
+        }
+        Ok(next)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -254,6 +342,7 @@ mod tests {
         for (threads, pp, tg) in [(2, 10., 11.), (4, 18., 20.), (8, 32., 20.5)] {
             for (n_prompt, n_gen, avg_ts) in [(256, 0, pp), (0, 64, tg)] {
                 samples.push(Sample {
+                    n_ubatch: 512,
                     n_threads: threads,
                     n_prompt,
                     n_gen,
@@ -265,6 +354,36 @@ mod tests {
         assert_eq!((p.prompt, p.generation, p.warm), (8, 4, false));
         samples.pop();
         assert!(recommend(&[2, 4, 8], &samples, false).is_err());
+        Ok(())
+    }
+    #[test]
+    fn long_prompt_benchmark_preserves_old_profiles_and_rejects_noise() -> Result<()> {
+        let p: Profile =
+            serde_json::from_str(r#"{"generation":2,"prompt":4,"warm":false,"scores":[]}"#)?;
+        assert_eq!(p.ubatch, 512);
+        let mut rows: Vec<_> = BATCHES
+            .iter()
+            .zip([100., 104., 89.])
+            .map(|(&n_ubatch, avg_ts)| Sample {
+                n_threads: 4,
+                n_prompt: 1024,
+                n_gen: 0,
+                n_ubatch,
+                avg_ts,
+            })
+            .collect();
+        assert_eq!(select_batch(p.clone(), &rows)?.ubatch, 512);
+        rows[1].avg_ts = 110.;
+        let p = select_batch(p, &rows)?;
+        assert_eq!(
+            (p.ubatch, p.prompt, p.generation, p.warm),
+            (256, 4, 2, false)
+        );
+        rows[0].avg_ts = 114.;
+        assert_eq!(select_batch(p.clone(), &rows)?.ubatch, 256);
+        assert!(select_batch(p.clone(), &rows[..2]).is_err());
+        rows[2].n_threads = 8;
+        assert!(select_batch(p, &rows).is_err());
         Ok(())
     }
     #[test]

@@ -8,6 +8,7 @@ use rig::{
 use serde::Deserialize;
 use serde_json::json;
 use std::{
+    collections::HashMap,
     net::TcpListener,
     os::windows::process::CommandExt,
     path::Path,
@@ -22,7 +23,17 @@ use crate::{
 };
 use std::sync::Arc;
 pub const MODEL: &str = "Qwen3.6-35B-A3B-Q4_K_M.gguf";
+#[derive(Default, serde::Serialize, Debug)]
+pub struct Analysis {
+    pub answer: String,
+    pub segments: usize,
+    pub summaries: usize,
+    pub reused: usize,
+}
+// Only store token counts, scoped to this model process and conversation.
+type TokenCache = HashMap<String, usize>;
 pub struct Server {
+    counts: TokenCache,
     child: Child,
     pub session: String,
     pub last_used: std::time::Instant,
@@ -109,6 +120,8 @@ impl Server {
                 &profile.generation.to_string(),
                 "-tb",
                 &profile.prompt.to_string(),
+                "-ub",
+                &profile.ubatch.to_string(),
                 "--metrics",
                 "--cache-ram",
                 "256",
@@ -124,6 +137,7 @@ impl Server {
             .spawn()
             .context("无法启动本地 llama-server")?;
         let mut s = Self {
+            counts: TokenCache::new(),
             child,
             url,
             key,
@@ -131,7 +145,8 @@ impl Server {
             last_used: std::time::Instant::now(),
         };
         let c = http()?;
-        for _ in 0..300 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        while std::time::Instant::now() < deadline {
             if let Some(code) = s.child.try_wait()? {
                 bail!("模型服务意外退出 {code}，请检查内存及模型文件")
             }
@@ -146,18 +161,27 @@ impl Server {
                     return Ok(s);
                 }
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
         bail!("模型启动超时")
     }
     pub async fn run(
-        &self,
+        &mut self,
         app: &tauri::AppHandle,
         docs: Vec<Source>,
         task: &str,
         past: &str,
-    ) -> Result<String> {
-        analyze(&self.url, &self.key, docs, task, past, Some(app)).await
+    ) -> Result<Analysis> {
+        analyze(
+            &self.url,
+            &self.key,
+            docs,
+            task,
+            past,
+            Some(app),
+            &mut self.counts,
+        )
+        .await
     }
 }
 struct Search {
@@ -299,21 +323,78 @@ async fn count_tokens(client: &reqwest::Client, url: &str, key: &str, text: &str
     let n = res.get("tokens")?.as_array()?.len();
     (n > 0).then_some(n)
 }
-async fn compact(url: &str, key: &str, parts: &[String], common: String) -> Option<Vec<String>> {
-    if parts.len() < 2 || parts.len() > 512 {
-        return None;
+struct Planner<'a> {
+    client: reqwest::Client,
+    url: &'a str,
+    key: &'a str,
+    cache: &'a mut TokenCache,
+    budget: Option<usize>,
+}
+impl Planner<'_> {
+    async fn pack(
+        &mut self,
+        parts: &[String],
+        common: &str,
+        summaries: bool,
+    ) -> Option<Vec<String>> {
+        if parts.len() < 2 || parts.len() > 4096 {
+            return None;
+        }
+        let limit = match self.budget {
+            Some(n) => n,
+            None => {
+                let n = count_tokens(&self.client, self.url, self.key, common).await?;
+                let limit = 3000usize.saturating_sub(n + 4);
+                self.budget = Some(limit);
+                limit
+            }
+        };
+        if limit == 0 {
+            return None;
+        }
+        let mut costs = Vec::with_capacity(parts.len());
+        for text in parts {
+            work::gate().await.ok()?;
+            let id = hash(text.as_bytes());
+            let n = if let Some(&n) = self.cache.get(&id) {
+                n
+            } else {
+                let n = count_tokens(&self.client, self.url, self.key, text).await?;
+                if self.cache.len() >= 4096 {
+                    self.cache.clear();
+                }
+                self.cache.insert(id, n);
+                n
+            };
+            // Over-budget original chunks may stand alone as before. A long summary
+            // must be split rather than sent as an oversized standalone prompt.
+            if summaries && n + 4 > limit {
+                return None;
+            }
+            costs.push(n + 4);
+        }
+        Some(coalesce(parts, &costs, limit))
     }
-    let client = http().ok()?;
-    let mut costs = Vec::new();
-    for text in std::iter::once(&common).chain(parts) {
-        work::gate().await.ok()?;
-        costs.push(count_tokens(&client, url, key, text).await? + 4);
+    async fn merge(&mut self, answers: Vec<String>, common: &str) -> Vec<String> {
+        let joined = answers.join("\n\n");
+        let fallback = split(&joined);
+        if fallback.len() <= 1 || answers.len() < 2 {
+            return fallback;
+        }
+        // Keep individual summaries intact wherever possible. A long summary
+        // can still use the original line split when that makes more progress.
+        let total = answers.len();
+        let mut blocks = answers;
+        for s in &mut blocks[..total - 1] {
+            s.push_str("\n\n");
+        }
+        if let Some(packed) = self.pack(&blocks, common, true).await {
+            if packed.len() <= fallback.len() && packed.len() < total {
+                return packed;
+            }
+        }
+        fallback
     }
-    Some(coalesce(
-        parts,
-        &costs[1..],
-        3000usize.saturating_sub(costs[0]),
-    ))
 }
 async fn analyze(
     url: &str,
@@ -322,7 +403,8 @@ async fn analyze(
     task: &str,
     past: &str,
     app: Option<&tauri::AppHandle>,
-) -> Result<String> {
+    cache: &mut TokenCache,
+) -> Result<Analysis> {
     let (mut parts, catalog) = context(&docs);
     ensure!(
         !docs.is_empty() && !task.trim().is_empty(),
@@ -347,6 +429,14 @@ async fn analyze(
         .rev()
         .collect::<String>();
     let scope = catalog.chars().take(600).collect::<String>();
+    let mut planner = Planner {
+        client: http()?,
+        url,
+        key,
+        cache,
+        budget: None,
+    };
+    let common = format!("{scope}\n{history}\n{task}");
     if parts.len() > 1 {
         work::progress(
             app,
@@ -355,8 +445,7 @@ async fn analyze(
             0,
             "按本机模型的实际 token 数合并相邻段落",
         );
-        if let Some(packed) = compact(url, key, &parts, format!("{scope}\n{history}\n{task}")).await
-        {
+        if let Some(packed) = planner.pack(&parts, &common, false).await {
             parts = packed
         }
     }
@@ -367,6 +456,10 @@ async fn analyze(
         hasher.update(doc.name.as_bytes());
     }
     let id = format!("{:x}", hasher.finalize());
+    let mut result = Analysis {
+        segments: parts.len(),
+        ..Default::default()
+    };
     let mut merging = false;
     for depth in 0..5 {
         let total = parts.len();
@@ -400,12 +493,16 @@ async fn analyze(
                 "分析文档"
             };
             work::progress(app, label, i, total, &format!("第 {} / {total} 段", i + 1));
+            if total > 1 {
+                result.summaries += 1;
+            }
             let cached = if app.is_some() && total > 1 {
                 work::get(&work::data()?, &ck)
             } else {
                 None
             };
             let answer = if let Some(v) = cached {
+                result.reused += 1;
                 v
             } else {
                 let v = agent.prompt(prompt).max_turns(6).await?.to_string();
@@ -425,10 +522,10 @@ async fn analyze(
             answers.push(answer)
         }
         if total == 1 {
-            return Ok(answers.remove(0));
+            result.answer = answers.remove(0);
+            return Ok(result);
         }
-        let joined = answers.join("\n\n");
-        parts = split(&joined);
+        parts = planner.merge(answers, &common).await;
         merging = true;
         if parts.len() >= total || depth == 4 {
             bail!("长文分段结果无法安全合并，请缩小摘录范围或按页处理，未生成不完整结论")
@@ -459,6 +556,36 @@ mod tests {
         assert_eq!(merged.len(), 2);
         assert_eq!(merged.concat(), data.concat());
         assert_eq!(coalesce(&data, &[600, 800, 1200], 0), data);
+    }
+    #[tokio::test]
+    async fn summaries_use_cached_counts_and_keep_all_evidence() -> Result<()> {
+        let answers: Vec<_> = (1..=6)
+            .map(|i| format!("第{i}页 {}", "甲".repeat(300)))
+            .collect();
+        let expected = answers.join("\n\n");
+        let old = split(&expected);
+        assert_eq!(old.len(), 2);
+        let mut cache = TokenCache::new();
+        for (i, s) in answers.iter().enumerate() {
+            let suffix = if i + 1 == answers.len() { "" } else { "\n\n" };
+            cache.insert(hash(format!("{s}{suffix}").as_bytes()), 330);
+        }
+        // No server: a cache miss must fall back to the original split.
+        let mut planner = Planner {
+            client: http()?,
+            url: "invalid",
+            key: "",
+            cache: &mut cache,
+            budget: Some(2500),
+        };
+        let packed = planner.merge(answers.clone(), "").await;
+        assert_eq!(packed, vec![expected]);
+        planner.budget = Some(400);
+        assert_eq!(planner.merge(answers.clone(), "").await, old);
+        planner.cache.clear();
+        planner.budget = Some(2500);
+        assert_eq!(planner.merge(answers, "").await, old);
+        Ok(())
     }
     #[test]
     fn lossless() {
@@ -510,6 +637,75 @@ mod protocol {
     use super::*;
     use std::io::{Read, Write};
     #[tokio::test]
+    async fn six_sections_use_one_final_pass() -> Result<()> {
+        let socket = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", socket.local_addr()?);
+        let mock = std::thread::spawn(move || {
+            let mut calls = 0;
+            let mut tokens = 0;
+            loop {
+                let (mut stream, _) = socket.accept().unwrap();
+                let mut data = vec![];
+                let req = loop {
+                    let mut buf = [0; 8192];
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    data.extend_from_slice(&buf[..n]);
+                    if let Some((header, body)) =
+                        String::from_utf8_lossy(&data).split_once("\r\n\r\n")
+                    {
+                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
+                            break (header.to_string(), json);
+                        }
+                    }
+                };
+                let body=if req.0.starts_with("POST /tokenize ") {
+                    tokens+=1;
+                    let text=req.1["content"].as_str().unwrap();
+                    let n=if text.contains("原文"){1600}else if text.contains("依据"){330}else{100};
+                    json!({"tokens":vec![1;n]})
+                } else {
+                    assert!(req.0.starts_with("POST /v1/chat/completions "));
+                    calls+=1;
+                    let prompt=req.1["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+                    let content=if calls<=6 {
+                        assert!(prompt.contains(&format!("原文{calls}")));
+                        format!("依据{calls} {}", "甲".repeat(300))
+                    }else{
+                        assert!(prompt.contains("作最终回答"));
+                        for i in 1..=6 {assert!(prompt.contains(&format!("依据{i}")));}
+                        "六段齐全".to_owned()
+                    };
+                    json!({"id":"mock","model":"doclens","object":"chat.completion","created":123,"choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})
+                }.to_string();
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
+                if calls == 7 {
+                    return tokens;
+                }
+            }
+        });
+        let docs = (1..=6)
+            .map(|i| example(&format!("原文{i} {}", "乙".repeat(1190))))
+            .collect();
+        let a = tokio::time::timeout(
+            Duration::from_secs(10),
+            analyze(
+                &url,
+                "test",
+                docs,
+                "逐项核对",
+                "",
+                None,
+                &mut TokenCache::new(),
+            ),
+        )
+        .await??;
+        assert_eq!(a.answer, "六段齐全");
+        assert_eq!((a.segments, a.summaries, a.reused), (6, 6, 0));
+        assert_eq!(mock.join().unwrap(), 13);
+        Ok(())
+    }
+    #[tokio::test]
     async fn rig_loopback() -> Result<()> {
         let socket = TcpListener::bind("127.0.0.1:0")?;
         let url = format!("http://{}", socket.local_addr()?);
@@ -559,10 +755,12 @@ mod protocol {
                 "提取金额",
                 "前轮约定",
                 None,
+                &mut TokenCache::new(),
             ),
         )
         .await??;
-        assert_eq!(a, "12800 元");
+        assert_eq!(a.answer, "12800 元");
+        assert_eq!((a.segments, a.summaries, a.reused), (1, 0, 0));
         mock.join().unwrap();
         Ok(())
     }

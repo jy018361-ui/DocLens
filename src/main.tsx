@@ -416,13 +416,15 @@ function App() {
   useEffect(() => {
     end.current?.scrollIntoView({ block: "end" });
   }, [chat.turns, chat.id]);
-  async function tune() {
+  async function tune(mode: "tune" | "batch") {
     if (!begin("测速")) throw Error("请先完成当前任务");
     open("");
     try {
       await invoke("control", { action: 0 });
-      const result = await invoke<Perf>("performance", { action: "tune" });
-      show("测速完成，已应用推荐线程数");
+      const result = await invoke<Perf>("performance", { action: mode });
+      show(mode === "batch"
+        ? `长文测速完成，当前读入批量为 ${result.profile.ubatch}`
+        : "测速完成，已应用推荐线程数");
       open("model");
       return result;
     } catch (e) {
